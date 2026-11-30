@@ -17,7 +17,7 @@ import json
 import urllib.request
 from urllib.parse import urlsplit
 
-from ..core.security_http import secure_urlopen
+from ..core.security_http import read_capped, secure_urlopen
 
 CONFIG_FETCH_TIMEOUT = 15
 CONFIG_FETCH_MAX_BYTES = 1024 * 1024
@@ -56,20 +56,14 @@ def _https_get_capped(
     buffering it whole)."""
     req = urllib.request.Request(url, headers={"User-Agent": _FETCH_UA})
     with secure_urlopen(req, timeout=timeout) as r:
-        chunks = []
-        total = 0
-        while True:
-            chunk = r.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise ConfigUrlError(
-                    f"The configuration is larger than "
-                    f"{max_bytes // 1024} KiB and was rejected."
-                )
-            chunks.append(chunk)
-    return b"".join(chunks).decode("utf-8")
+        try:
+            body = read_capped(r, max_bytes)
+        except RuntimeError as e:
+            raise ConfigUrlError(
+                f"The configuration is larger than "
+                f"{max_bytes // 1024} KiB and was rejected."
+            ) from e
+    return body.decode("utf-8")
 
 
 def fetch_config_url(url: str) -> tuple[dict | None, str | None, str]:

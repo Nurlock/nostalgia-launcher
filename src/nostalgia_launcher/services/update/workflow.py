@@ -42,7 +42,7 @@ from ..update_backend.torrent_update import available as _torrent_lib_available
 from ..update_backend.worker_base import WorkerBase
 from . import stages_manifest as _manifest_stage
 from . import stages_torrent as _torrent_stage
-from .http import download_file
+from .http import download_delta_chunks, download_file
 from .ownership import (
     check_server_write as _check_server_write,
 )
@@ -703,7 +703,13 @@ class UpdateWorker(WorkerBase):
         return self._scenarios
 
     def download(
-        self, url: str, dest: str, size: object, name: str = ""
+        self,
+        url: str,
+        dest: str,
+        size: object,
+        name: str = "",
+        *,
+        client: object = None,
     ) -> str | None:
         total_ref = {"total": self._total, "downloaded": self._downloaded}
         result = download_file(
@@ -718,6 +724,7 @@ class UpdateWorker(WorkerBase):
             progress=self.progress,
             total_ref=total_ref,
             counted=self._counted,
+            client=client,
         )
         self._total = total_ref["total"]
         self._downloaded = total_ref["downloaded"]
@@ -941,117 +948,214 @@ class UpdateWorker(WorkerBase):
             if isinstance(e, dict) and isinstance(e.get("path"), str)
         }
         total = len(paths)
+        total_bytes = sum(
+            by_path.get(p, {}).get("size", 0) for p in paths if p in by_path
+        )
+        if total_bytes > 0:
+            self._total = total_bytes
+            self._downloaded = 0
         try:
             server_owned = _snapshot_manifest_paths()
             user_owned = _user_paths_from_records(_snapshot_user_records())
         except Exception:
             server_owned, user_owned = set(), set()
-        for i, path in enumerate(sorted(paths)):
-            if self._cancel:
-                self._cancelled_abort()
-                return False
-            if not _check_server_write(
-                path, server_owned, user_owned, self.log
-            ):
-                self.log(
-                    f"[manifest] Skipping user-managed path: {path}.", "err"
-                )
-                self._dispatcher.post(
-                    UpdateFailed(
-                        message=f"refused user path: {path}", op="update"
-                    )
-                )
-                return False
-            entry = by_path.get(path)
-            if entry is None:
-                self.log(f"[manifest] No entry for {path}.", "err")
-                self._dispatcher.post(
-                    UpdateFailed(
-                        message=f"manifest entry missing: {path}",
-                        op="update",
-                    )
-                )
-                return False
-            url = entry.get("download_url", "")
-            size = entry.get("size", 0)
-            dest = os.path.join(self.out_dir, path.replace("/", os.sep))
-            self.progress(
-                i / max(total, 1),
-                f"Downloading {path}…",
-                phase="Downloading",
-                transport="HTTPS",
-                current_file=path,
+
+        http_client = None
+        try:
+            from ...core.constants import DOWNLOAD_TIMEOUT
+            from ...core.security_http import make_secure_client
+
+            http_client = make_secure_client(
+                timeout=DOWNLOAD_TIMEOUT, follow_redirects=True
             )
-            self.log(f"[manifest] Downloading {path}…", "acct")
-            try:
-                # Atomic landing: download to .tmp and replace only after
-                # the sha gate passes, so a corrupt payload can never
-                # delete a good original.
-                self.download(url, dest + ".tmp", size, path)
-            except Exception as e:
-                try:
-                    os.remove(dest + ".tmp")
-                except OSError:
-                    pass
+        except Exception:
+            http_client = None
+
+        has_client_kw = True
+        try:
+            import inspect
+
+            sig = inspect.signature(self.download)
+            has_client_kw = "client" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+        except Exception:
+            has_client_kw = False
+
+        try:
+            for i, path in enumerate(sorted(paths)):
                 if self._cancel:
                     self._cancelled_abort()
                     return False
-                self.log(f"[manifest] Download failed ({path}): {e}", "err")
-                self._dispatcher.post(
-                    UpdateFailed(message=str(e), op="update")
-                )
-                return False
-            want = entry.get("sha256", "")
-            want = want.strip().lower() if isinstance(want, str) else ""
-            landing = dest + ".tmp"
-            if want:
-                from ...core.filesystem import sha256_file as _sha256
-
-                try:
-                    got = _sha256(landing)
-                except OSError as e:
-                    try:
-                        os.remove(landing)
-                    except OSError:
-                        pass
-                    self.log(f"[manifest] Could not hash {path}: {e}", "err")
-                    self._dispatcher.post(
-                        UpdateFailed(
-                            message=f"manifest sha256 mismatch: {path}",
-                            op="update",
-                        )
-                    )
-                    return False
-                if got != want:
-                    try:
-                        os.remove(landing)
-                    except OSError:
-                        pass
-                    self.log(f"[manifest] sha256 mismatch: {path}", "err")
-                    self._dispatcher.post(
-                        UpdateFailed(
-                            message=f"manifest sha256 mismatch: {path}",
-                            op="update",
-                        )
-                    )
-                    return False
-            try:
-                os.replace(landing, dest)
-            except OSError as e:
-                self.log(f"[manifest] Could not install {path}: {e}", "err")
-                self._dispatcher.post(
-                    UpdateFailed(message=str(e), op="update")
-                )
-                return False
-            for dll in _manifest.dlls_for_path(path):
-                from .. import mods as _mods
-
-                try:
-                    _mods.add_dll(self.out_dir, dll)
-                except Exception as e:
+                if not _check_server_write(
+                    path, server_owned, user_owned, self.log
+                ):
                     self.log(
-                        f"[manifest] Could not register {dll}: {e}", "err"
+                        f"[manifest] Skipping user-managed path: {path}.",
+                        "err",
                     )
+                    self._dispatcher.post(
+                        UpdateFailed(
+                            message=f"refused user path: {path}", op="update"
+                        )
+                    )
+                    return False
+                entry = by_path.get(path)
+                if entry is None:
+                    self.log(f"[manifest] No entry for {path}.", "err")
+                    self._dispatcher.post(
+                        UpdateFailed(
+                            message=f"manifest entry missing: {path}",
+                            op="update",
+                        )
+                    )
+                    return False
+                url = entry.get("download_url", "")
+                size = entry.get("size", 0)
+                dest = os.path.join(self.out_dir, path.replace("/", os.sep))
+                want = entry.get("sha256", "")
+                want = want.strip().lower() if isinstance(want, str) else ""
+                chunks = entry.get("chunks")
+
+                delta_done = False
+                if (
+                    isinstance(chunks, list)
+                    and chunks
+                    and os.path.isfile(dest)
+                    and want
+                    and isinstance(size, int)
+                ):
+                    try:
+                        self.log(
+                            f"[manifest] Checking delta chunks for {path}…",
+                            "acct",
+                        )
+                        delta_sha = download_delta_chunks(
+                            url=url,
+                            dest=dest,
+                            size=size,
+                            expected_sha256=want,
+                            chunks=chunks,
+                            name=path,
+                            client=http_client,
+                            dispatcher=self._dispatcher,
+                            progress=self.progress,
+                            log=self.log,
+                            is_cancelled=lambda: self._cancel,
+                        )
+                        if delta_sha and delta_sha.lower() == want.lower():
+                            delta_done = True
+                            self._downloaded += size
+                            self.log(
+                                f"[manifest] Landed {path} (delta).", "ok"
+                            )
+                    except Exception as e:
+                        if self._cancel:
+                            self._cancelled_abort()
+                            return False
+                        self.log(
+                            f"[manifest] Delta update fell back ({path}): {e}",
+                            "dim",
+                        )
+
+                if not delta_done:
+                    self.progress(
+                        i / max(total, 1),
+                        f"Downloading {path}…",
+                        phase="Downloading",
+                        transport="HTTPS",
+                        current_file=path,
+                        downloaded=self._downloaded,
+                        total=self._total,
+                    )
+                    self.log(f"[manifest] Downloading {path}…", "acct")
+                    try:
+                        # Atomic landing: download to .tmp and replace only after
+                        # the sha gate passes, so a corrupt payload can never
+                        # delete a good original.
+                        dl_kw = (
+                            {"client": http_client}
+                            if (has_client_kw and http_client is not None)
+                            else {}
+                        )
+                        self.download(url, dest + ".tmp", size, path, **dl_kw)
+                    except Exception as e:
+                        try:
+                            os.remove(dest + ".tmp")
+                        except OSError:
+                            pass
+                        if self._cancel:
+                            self._cancelled_abort()
+                            return False
+                        self.log(
+                            f"[manifest] Download failed ({path}): {e}", "err"
+                        )
+                        self._dispatcher.post(
+                            UpdateFailed(message=str(e), op="update")
+                        )
+                        return False
+                    landing = dest + ".tmp"
+                    if want:
+                        from ...core.filesystem import sha256_file as _sha256
+
+                        try:
+                            got = _sha256(landing)
+                        except OSError as e:
+                            try:
+                                os.remove(landing)
+                            except OSError:
+                                pass
+                            self.log(
+                                f"[manifest] Could not hash {path}: {e}", "err"
+                            )
+                            self._dispatcher.post(
+                                UpdateFailed(
+                                    message=f"manifest sha256 mismatch: {path}",
+                                    op="update",
+                                )
+                            )
+                            return False
+                        if got != want:
+                            try:
+                                os.remove(landing)
+                            except OSError:
+                                pass
+                            self.log(
+                                f"[manifest] sha256 mismatch: {path}", "err"
+                            )
+                            self._dispatcher.post(
+                                UpdateFailed(
+                                    message=f"manifest sha256 mismatch: {path}",
+                                    op="update",
+                                )
+                            )
+                            return False
+                    try:
+                        os.replace(landing, dest)
+                    except OSError as e:
+                        self.log(
+                            f"[manifest] Could not install {path}: {e}", "err"
+                        )
+                        self._dispatcher.post(
+                            UpdateFailed(message=str(e), op="update")
+                        )
+                        return False
+                for dll in _manifest.dlls_for_path(path):
+                    from .. import mods as _mods
+
+                    try:
+                        _mods.add_dll(self.out_dir, dll)
+                    except Exception as e:
+                        self.log(
+                            f"[manifest] Could not register {dll}: {e}", "err"
+                        )
+        finally:
+            if http_client is not None and hasattr(http_client, "close"):
+                try:
+                    http_client.close()
+                except Exception:
+                    pass
         _manifest.remember_installed_version(
             snapshot.get("version", ""), snapshot.get("url", "")
         )

@@ -129,14 +129,38 @@ def parse_manifest(doc: object, schema: dict) -> tuple[str, list[dict]]:
             ) from e
         if not download_url.startswith("https://"):
             raise ValueError("manifest download URL must be https")
-        entries.append(
-            {
-                "path": path,
-                "size": int(size_raw),
-                "sha256": sha,
-                "download_url": download_url,
-            }
-        )
+        entry_data: dict[str, object] = {
+            "path": path,
+            "size": int(size_raw),
+            "sha256": sha,
+            "download_url": download_url,
+        }
+        raw_chunks = raw.get("chunks")
+        if isinstance(raw_chunks, list) and raw_chunks:
+            valid_chunks: list[dict[str, object]] = []
+            for c in raw_chunks:
+                if isinstance(c, dict):
+                    off = c.get("offset")
+                    csz = c.get("size")
+                    csha = c.get("sha256")
+                    if (
+                        isinstance(off, int)
+                        and isinstance(csz, int)
+                        and isinstance(csha, str)
+                        and off >= 0
+                        and csz > 0
+                        and len(csha.strip()) == 64
+                    ):
+                        valid_chunks.append(
+                            {
+                                "offset": off,
+                                "size": csz,
+                                "sha256": csha.strip().lower(),
+                            }
+                        )
+            if valid_chunks:
+                entry_data["chunks"] = valid_chunks
+        entries.append(entry_data)
     return version, entries
 
 

@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from _torrent_fakes import fake_urlopen
+from _torrent_fakes import BodyResp, fake_urlopen
 
 import nostalgia_launcher.core.config_store as config_store
 from nostalgia_launcher.services import manifest as _manifest
@@ -47,6 +47,31 @@ def test_parse_manifest_extracts_entries():
         "https://updates.example.com/files/Data/patch-A.MPQ"
     )
     assert entries[0]["size"] == 100
+
+
+def test_parse_manifest_extracts_chunks():
+    doc = _doc()
+    doc["files"][0]["chunks"] = [
+        {"offset": 0, "size": 60, "sha256": "1" * 64},
+        {"offset": 60, "size": 40, "sha256": "2" * 64},
+        {"offset": -1, "size": 10, "sha256": "3" * 64},
+        {"offset": 100, "size": 0, "sha256": "4" * 64},
+        {"offset": 100, "size": 10, "sha256": "short"},
+        "not-a-dict",
+    ]
+    version, entries = _manifest.parse_manifest(doc, _schema())
+    assert len(entries[0]["chunks"]) == 2
+    assert entries[0]["chunks"][0] == {
+        "offset": 0,
+        "size": 60,
+        "sha256": "1" * 64,
+    }
+    assert entries[0]["chunks"][1] == {
+        "offset": 60,
+        "size": 40,
+        "sha256": "2" * 64,
+    }
+    assert "chunks" not in entries[1]
 
 
 def test_parse_manifest_rejects_traversal():
@@ -526,6 +551,112 @@ def test_manifest_overlay_download_sha_gate(tmp_path, monkeypatch):
     assert failed and "sha256 mismatch" in failed[0].message
 
 
+def test_manifest_overlay_download_uses_delta_chunks(tmp_path, monkeypatch):
+    """When chunks exist in manifest entry and local file exists, delta download
+    is used and full download is bypassed."""
+    import hashlib
+    import os as _os
+
+    import nostalgia_launcher.services.update.workflow as w
+
+    good = b"good-bytes-for-delta"
+    chunks = [
+        {
+            "offset": 0,
+            "size": len(good),
+            "sha256": hashlib.sha256(good).hexdigest(),
+        }
+    ]
+    entries = [
+        {
+            "path": "Data/a.MPQ",
+            "size": len(good),
+            "sha256": hashlib.sha256(good).hexdigest(),
+            "download_url": "https://u/m/Data/a.MPQ",
+            "chunks": chunks,
+        }
+    ]
+    worker = _manifest_worker(tmp_path, monkeypatch, entries)
+    dest = _os.path.join(worker.out_dir, "Data", "a.MPQ")
+    _os.makedirs(_os.path.dirname(dest), exist_ok=True)
+    with open(dest, "wb") as f:
+        f.write(b"old-bytes-on-disk-")
+
+    delta_called = []
+
+    def _fake_delta(*args, **kwargs):
+        delta_called.append(kwargs.get("name") or args[0])
+        with open(dest, "wb") as f:
+            f.write(good)
+        return hashlib.sha256(good).hexdigest().upper()
+
+    download_called = []
+
+    def _fake_download(self, url, dest, size, name="", **kw):
+        download_called.append(name)
+
+    monkeypatch.setattr(w, "download_delta_chunks", _fake_delta)
+    monkeypatch.setattr(w.UpdateWorker, "download", _fake_download)
+
+    assert worker._manifest_overlay_download({"Data/a.MPQ"}) is True
+    assert len(delta_called) == 1
+    assert len(download_called) == 0
+    assert open(dest, "rb").read() == good
+
+
+def test_manifest_overlay_download_delta_fallback(tmp_path, monkeypatch):
+    """When delta download returns None, falls back to full download."""
+    import hashlib
+    import os as _os
+
+    import nostalgia_launcher.services.update.workflow as w
+
+    good = b"good-bytes-for-fallback"
+    chunks = [
+        {
+            "offset": 0,
+            "size": len(good),
+            "sha256": hashlib.sha256(good).hexdigest(),
+        }
+    ]
+    entries = [
+        {
+            "path": "Data/a.MPQ",
+            "size": len(good),
+            "sha256": hashlib.sha256(good).hexdigest(),
+            "download_url": "https://u/m/Data/a.MPQ",
+            "chunks": chunks,
+        }
+    ]
+    worker = _manifest_worker(tmp_path, monkeypatch, entries)
+    dest = _os.path.join(worker.out_dir, "Data", "a.MPQ")
+    _os.makedirs(_os.path.dirname(dest), exist_ok=True)
+    with open(dest, "wb") as f:
+        f.write(b"old-bytes-on-disk-")
+
+    delta_called = []
+
+    def _fake_delta(*args, **kwargs):
+        delta_called.append(True)
+        return None
+
+    download_called = []
+
+    def _fake_download(self, url, dest, size, name="", **kw):
+        download_called.append(name)
+        _os.makedirs(_os.path.dirname(dest), exist_ok=True)
+        with open(dest, "wb") as f:
+            f.write(good)
+
+    monkeypatch.setattr(w, "download_delta_chunks", _fake_delta)
+    monkeypatch.setattr(w.UpdateWorker, "download", _fake_download)
+
+    assert worker._manifest_overlay_download({"Data/a.MPQ"}) is True
+    assert len(delta_called) == 1
+    assert len(download_called) == 1
+    assert open(dest, "rb").read() == good
+
+
 def test_manifest_overlay_download_registers_dlls(tmp_path, monkeypatch):
     """Bundled DLLs land in dlls.txt (mirrors the MODS tab install:
     without registration the client never loads them)."""
@@ -746,3 +877,188 @@ def test_reconcile_dlls_skips_missing_files(tmp_path, monkeypatch):
     assert _manifest.reconcile_dlls(str(client)) == 1
     assert (client / "dlls.txt").read_text().splitlines() == ["Present.dll"]
     assert _manifest.reconcile_dlls(str(client)) == 0
+
+
+def test_manifest_delta_update_mock_file_with_mock_manifest(
+    tmp_path, monkeypatch
+):
+    """End-to-end delta update: a mock file on disk is updated with a mock
+    manifest using HTTP Range requests for only the missing chunks."""
+    import hashlib
+
+    import nostalgia_launcher.services.update.workflow as w
+    from nostalgia_launcher.core.filesystem import sha256_file
+    from nostalgia_launcher.services.update.scenarios import (
+        ManifestUpdateScenario,
+        ServerDownloadScenarios,
+    )
+    from nostalgia_launcher.state.events import (
+        EventDispatcher,
+        TorrentDiffReady,
+        TorrentUpToDate,
+        UpdateCompleted,
+    )
+
+    # Prepare chunks: 5 chunks of 1024 bytes each.
+    # Chunks 0, 2, 4 are identical between old and new (60% reusable).
+    # Chunks 1 and 3 are changed in the new version.
+    chunk0 = b"A" * 1024
+    chunk1_old = b"B_old" * 200 + b"B" * 24
+    chunk1_new = b"B_new" * 200 + b"B" * 24
+    chunk2 = b"C" * 1024
+    chunk3_old = b"D_old" * 200 + b"D" * 24
+    chunk3_new = b"D_new" * 200 + b"D" * 24
+    chunk4 = b"E" * 1024
+
+    old_file_bytes = chunk0 + chunk1_old + chunk2 + chunk3_old + chunk4
+    new_file_bytes = chunk0 + chunk1_new + chunk2 + chunk3_new + chunk4
+
+    chunks_manifest = [
+        {
+            "offset": 0,
+            "size": 1024,
+            "sha256": hashlib.sha256(chunk0).hexdigest(),
+        },
+        {
+            "offset": 1024,
+            "size": 1024,
+            "sha256": hashlib.sha256(chunk1_new).hexdigest(),
+        },
+        {
+            "offset": 2048,
+            "size": 1024,
+            "sha256": hashlib.sha256(chunk2).hexdigest(),
+        },
+        {
+            "offset": 3072,
+            "size": 1024,
+            "sha256": hashlib.sha256(chunk3_new).hexdigest(),
+        },
+        {
+            "offset": 4096,
+            "size": 1024,
+            "sha256": hashlib.sha256(chunk4).hexdigest(),
+        },
+    ]
+    target_sha256 = hashlib.sha256(new_file_bytes).hexdigest()
+
+    manifest_doc = {
+        "contentVersion": "2.0.0",
+        "filesBaseUrl": "https://updates.example.com/files/",
+        "files": [
+            {
+                "path": "Data/patch-A.MPQ",
+                "size": len(new_file_bytes),
+                "sha256": target_sha256,
+                "chunks": chunks_manifest,
+            }
+        ],
+    }
+
+    manifest_block = {
+        "url": "https://updates.example.com/manifest.json",
+        "schema": {
+            "files": "files",
+            "version": "contentVersion",
+            "base_url": "filesBaseUrl",
+            "entry": {"path": "path", "size": "size", "sha256": "sha256"},
+            "download_url": "{base_url}{path}",
+        },
+        "routes": [{"match": "Data/*.MPQ", "as": "asset"}],
+    }
+
+    client = tmp_path / "client"
+    (client / "Data").mkdir(parents=True)
+    mock_file = client / "Data" / "patch-A.MPQ"
+    mock_file.write_bytes(old_file_bytes)
+    (client / "WoW.exe").write_bytes(b"MZ-mock-executable")
+
+    config_store.configure(
+        str(tmp_path / "config.json"), str(tmp_path / "cache.json")
+    )
+    config_store.save_config({})
+
+    monkeypatch.setattr(_manifest, "_manifest_block", lambda: manifest_block)
+
+    def _mock_urlopen(req, timeout=30, **kw):
+        url = getattr(req, "full_url", req)
+        if url == "https://updates.example.com/manifest.json":
+            return BodyResp(json.dumps(manifest_doc).encode("utf-8"))
+        raise AssertionError(f"Unexpected urlopen request: {url}")
+
+    monkeypatch.setattr(_manifest, "secure_urlopen", _mock_urlopen)
+
+    range_headers_seen = []
+
+    class _MockHttpxStream:
+        def __init__(self, payload, status_code=206):
+            self._payload = payload
+            self.status_code = status_code
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def iter_raw(self, n=65536):
+            yield self._payload
+
+        def iter_bytes(self, n=65536):
+            yield self._payload
+
+    class _MockHttpxClient:
+        def stream(self, method, url, headers=None, **kw):
+            assert method == "GET"
+            assert url == "https://updates.example.com/files/Data/patch-A.MPQ"
+            range_hdr = (headers or {}).get("Range", "")
+            range_headers_seen.append(range_hdr)
+            if range_hdr == "bytes=1024-2047":
+                return _MockHttpxStream(chunk1_new, status_code=206)
+            elif range_hdr == "bytes=3072-4095":
+                return _MockHttpxStream(chunk3_new, status_code=206)
+            raise AssertionError(f"Unexpected Range request: {range_hdr}")
+
+        def close(self):
+            pass
+
+    import nostalgia_launcher.core.security_http as sec_http
+
+    monkeypatch.setattr(
+        sec_http, "make_secure_client", lambda **kw: _MockHttpxClient()
+    )
+
+    scenarios = ServerDownloadScenarios(
+        initial=None,
+        update=ManifestUpdateScenario(manifest_block),
+    )
+
+    # 1. Verification discovers the mock file is stale against the manifest
+    disp_v1 = EventDispatcher()
+    verifier_1 = w.VerifyWorker(str(client), disp_v1, source=scenarios)
+    verifier_1.run()
+    diff_events = [
+        e for e in disp_v1.drain() if isinstance(e, TorrentDiffReady)
+    ]
+    assert len(diff_events) == 1
+    assert diff_events[0].stale == ["manifest:Data/patch-A.MPQ"]
+
+    # 2. Update worker runs incremental update on the stale mock file
+    disp_u = EventDispatcher()
+    updater = w.UpdateWorker(str(client), disp_u, scenarios=scenarios)
+    updater.run_incremental(wanted=set(diff_events[0].stale))
+    update_events = disp_u.drain()
+    assert any(isinstance(e, UpdateCompleted) for e in update_events)
+
+    # 3. Verify only missing ranges were requested via HTTP Range
+    assert range_headers_seen == ["bytes=1024-2047", "bytes=3072-4095"]
+
+    # 4. Verify mock file on disk now matches target content and hash
+    assert mock_file.read_bytes() == new_file_bytes
+    assert sha256_file(str(mock_file)) == target_sha256
+
+    # 5. Re-running verification confirms the client is now up-to-date
+    disp_v2 = EventDispatcher()
+    verifier_2 = w.VerifyWorker(str(client), disp_v2, source=scenarios)
+    verifier_2.run()
+    assert any(isinstance(e, TorrentUpToDate) for e in disp_v2.drain())

@@ -356,3 +356,304 @@ def download_file(
     raise RuntimeError(
         f"Download failed after {DOWNLOAD_RETRY} attempts: {redact_url(url)}"
     ) from last_exc
+
+
+def download_delta_chunks(
+    url: str,
+    dest: str,
+    size: int,
+    expected_sha256: str,
+    chunks: list[dict],
+    name: str = "",
+    *,
+    client=None,
+    dispatcher=None,
+    progress=None,
+    log=None,
+    is_cancelled=None,
+) -> str | None:
+    """Download only modified chunks using HTTP Range requests and assemble.
+
+    Compares local chunks from `dest` against `chunks` (offset, size, sha256).
+    If a significant portion (>= 10%) of the local file can be reused and
+    some chunks differ, only missing chunks are fetched over HTTP Range,
+    assembled into a temporary file, verified against `expected_sha256`,
+    and atomically moved to `dest`.
+
+    Returns the verified uppercase SHA-256 on success, or None to signal
+    fallback to a standard full download.
+    """
+    from ...core.filesystem import sha256_file
+
+    name = name or os.path.basename(dest)
+
+    def _log(msg: str, tag: str = "") -> None:
+        if log:
+            log(msg, tag)
+        elif dispatcher is not None:
+            from ...state.events import LogMessage
+
+            dispatcher.post(LogMessage(msg, tag))
+
+    def _progress(value: float, label: str = "", **kw: object) -> None:
+        if progress:
+            progress(value, label, **kw)
+        elif dispatcher is not None:
+            from ...state.events import ProgressChanged
+
+            dispatcher.post(
+                ProgressChanged(
+                    value,
+                    label,
+                    phase=str(kw.get("phase", "")),
+                    transport=str(kw.get("transport", "")),
+                    current_file=str(kw.get("current_file", "")),
+                    downloaded=int(kw.get("downloaded", 0)),  # type: ignore[arg-type]
+                    total=int(kw.get("total", 0)),  # type: ignore[arg-type]
+                    speed=float(kw.get("speed", 0.0)),  # type: ignore[arg-type]
+                )
+            )
+
+    if not os.path.isfile(dest):
+        return None
+    try:
+        local_size = os.path.getsize(dest)
+    except OSError:
+        return None
+
+    reusable: list[dict] = []
+    missing: list[dict] = []
+    try:
+        with open(dest, "rb") as f_local:
+            for c in chunks:
+                if is_cancelled and is_cancelled():
+                    raise RuntimeError("Cancelled")
+                off = int(c.get("offset", 0))  # type: ignore[call-overload]
+                csz = int(c.get("size", 0))  # type: ignore[call-overload]
+                want_sha = str(c.get("sha256", "")).strip().lower()
+                if off + csz <= local_size:
+                    f_local.seek(off)
+                    chunk_bytes = f_local.read(csz)
+                    if (
+                        len(chunk_bytes) == csz
+                        and hashlib.sha256(chunk_bytes).hexdigest() == want_sha
+                    ):
+                        reusable.append(c)
+                        continue
+                missing.append(c)
+    except Exception as e:
+        _log(f"  Delta local chunk check failed: {e}", "dim")
+        return None
+
+    if not missing:
+        try:
+            got = sha256_file(dest)
+            if got.lower() == expected_sha256.lower():
+                return got.upper()
+        except OSError:
+            pass
+        return None
+
+    reusable_bytes = sum(int(c.get("size", 0)) for c in reusable)  # type: ignore[call-overload]
+    missing_bytes = sum(int(c.get("size", 0)) for c in missing)  # type: ignore[call-overload]
+
+    if not reusable or reusable_bytes < 0.1 * size:
+        return None
+
+    _log(
+        f"  Delta update: {len(reusable)}/{len(chunks)} chunks match "
+        f"({fmt_size(reusable_bytes)} reused, "
+        f"{fmt_size(missing_bytes)} to download)…",
+        "acct",
+    )
+
+    missing_sorted = sorted(missing, key=lambda c: int(c.get("offset", 0)))  # type: ignore[call-overload]
+    ranges: list[tuple[int, int, list[dict]]] = []
+    first_off = int(missing_sorted[0].get("offset", 0))  # type: ignore[call-overload]
+    first_sz = int(missing_sorted[0].get("size", 0))  # type: ignore[call-overload]
+    cur_start = first_off
+    cur_end = first_off + first_sz
+    cur_chunks = [missing_sorted[0]]
+    for c in missing_sorted[1:]:
+        c_off = int(c.get("offset", 0))  # type: ignore[call-overload]
+        c_sz = int(c.get("size", 0))  # type: ignore[call-overload]
+        if c_off == cur_end:
+            cur_end += c_sz
+            cur_chunks.append(c)
+        else:
+            ranges.append((cur_start, cur_end, cur_chunks))
+            cur_start = c_off
+            cur_end = c_off + c_sz
+            cur_chunks = [c]
+    ranges.append((cur_start, cur_end, cur_chunks))
+
+    tmp = dest + ".tmp"
+    try:
+        shutil.copyfile(dest, tmp)
+        try:
+            os.chmod(tmp, 0o644)
+        except OSError:
+            pass
+        with open(tmp, "r+b") as f_dst:
+            f_dst.truncate(size)
+    except Exception as e:
+        _log(f"  Delta prepare tmp failed: {e}", "dim")
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return None
+
+    client_to_use = client
+    own_client = False
+    if client_to_use is None:
+        _check_url(url)
+        client_to_use = make_secure_client(
+            timeout=DOWNLOAD_TIMEOUT, follow_redirects=True
+        )
+        own_client = True
+
+    downloaded_bytes = 0
+    t0 = time.monotonic()
+    bytes_at_t0 = 0
+    current_speed = 0.0
+    last_prog_t = t0
+
+    try:
+        with open(tmp, "r+b") as f_dst:
+            for r_start, r_end, r_chunks in ranges:
+                if is_cancelled and is_cancelled():
+                    raise RuntimeError("Cancelled")
+                r_len = r_end - r_start
+                headers = {
+                    "User-Agent": UA,
+                    "Accept-Encoding": "identity",
+                    "Range": f"bytes={r_start}-{r_end - 1}",
+                }
+                resp_obj = client_to_use.stream("GET", url, headers=headers)
+                with resp_obj as resp:
+                    status_code = getattr(resp, "status_code", 0)
+                    if status_code != 206:
+                        _log(
+                            f"  Server returned HTTP {status_code} "
+                            "for Range request, falling back",
+                            "dim",
+                        )
+                        return None
+                    f_dst.seek(r_start)
+                    chunk_stream = (
+                        resp.iter_raw(128 * 1024)
+                        if hasattr(resp, "iter_raw")
+                        else resp.iter_bytes(128 * 1024)
+                    )
+                    range_received = 0
+                    for chunk in chunk_stream:
+                        if is_cancelled and is_cancelled():
+                            raise RuntimeError("Cancelled")
+                        if not chunk:
+                            break
+                        f_dst.write(chunk)
+                        chunk_len = len(chunk)
+                        range_received += chunk_len
+                        downloaded_bytes += chunk_len
+                        now = time.monotonic()
+                        dt = now - t0
+                        if dt >= 0.5:
+                            current_speed = (
+                                downloaded_bytes - bytes_at_t0
+                            ) / dt
+                            t0, bytes_at_t0 = now, downloaded_bytes
+                        if now - last_prog_t >= 0.25:
+                            last_prog_t = now
+                            _progress(
+                                downloaded_bytes / missing_bytes,
+                                f"{name}   •   "
+                                f"{fmt_size(downloaded_bytes)} / "
+                                f"{fmt_size(missing_bytes)} (delta)   •   "
+                                f"{fmt_speed(current_speed)}",
+                                phase="Downloading",
+                                transport="HTTP (delta)",
+                                current_file=name,
+                                downloaded=downloaded_bytes,
+                                total=missing_bytes,
+                                speed=current_speed,
+                            )
+                    if range_received != r_len:
+                        _log(
+                            f"  Range truncated ({range_received}/{r_len} bytes), "
+                            "falling back",
+                            "dim",
+                        )
+                        return None
+
+                for c in r_chunks:
+                    c_off = int(c.get("offset", 0))  # type: ignore[call-overload]
+                    c_sz = int(c.get("size", 0))  # type: ignore[call-overload]
+                    c_sha = str(c.get("sha256", "")).strip().lower()
+                    f_dst.seek(c_off)
+                    v_data = f_dst.read(c_sz)
+                    if hashlib.sha256(v_data).hexdigest() != c_sha:
+                        _log(
+                            f"  Downloaded chunk at offset {c_off} "
+                            "hash mismatch, falling back",
+                            "dim",
+                        )
+                        return None
+    except Exception as e:
+        if is_cancelled and is_cancelled():
+            raise RuntimeError("Cancelled") from None
+        _log(f"  Delta download failed: {e}", "dim")
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return None
+    finally:
+        if own_client and client_to_use is not None:
+            try:
+                client_to_use.close()
+            except Exception:
+                pass
+
+    try:
+        got_sha = sha256_file(tmp)
+        if got_sha.lower() != expected_sha256.lower():
+            _log(
+                f"  Delta assembled SHA-256 mismatch "
+                f"(got {got_sha}, want {expected_sha256})",
+                "dim",
+            )
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return None
+        os.replace(tmp, dest)
+        _log(
+            f"  ✓ Delta update complete: {name} "
+            f"({fmt_size(missing_bytes)} downloaded, "
+            f"{fmt_size(reusable_bytes)} saved)",
+            "ok",
+        )
+        _progress(
+            1.0,
+            f"{name}   •   {fmt_size(missing_bytes)} / "
+            f"{fmt_size(missing_bytes)} (delta)",
+            phase="Downloading",
+            transport="HTTP (delta)",
+            current_file=name,
+            downloaded=missing_bytes,
+            total=missing_bytes,
+            speed=current_speed,
+        )
+        return got_sha.upper()
+    except Exception as e:
+        _log(f"  Delta finalize failed: {e}", "dim")
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return None

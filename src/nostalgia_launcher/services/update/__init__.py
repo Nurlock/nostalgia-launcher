@@ -11,7 +11,7 @@ from . import (
     stages_manifest,
     stages_torrent,
 )
-from .http import download_file
+from .http import download_delta_chunks, download_file
 from .workflow import (
     TORRENT_VALIDATION_CACHE_KEY,
     DownloadSource,
@@ -27,6 +27,7 @@ __all__ = [
     "TORRENT_VALIDATION_CACHE_KEY",
     "UpdateWorker",
     "VerifyWorker",
+    "download_delta_chunks",
     "download_file",
     "is_available",
     "ownership",

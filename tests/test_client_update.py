@@ -344,6 +344,214 @@ def test_download_file_speed_does_not_blink(tmp_path, monkeypatch):
         assert s > 0.0, f"Speed should be positive, got {s}"
 
 
+def test_download_delta_chunks_success(tmp_path):
+    """Only missing chunks are requested with HTTP Range; file is assembled."""
+    import hashlib
+
+    import nostalgia_launcher.services.update.http as http_mod
+
+    chunk0 = b"A" * 100
+    chunk1_old = b"B_old" * 20
+    chunk1_new = b"B_new" * 20
+    chunk2 = b"C" * 100
+
+    local_bytes = chunk0 + chunk1_old + chunk2
+    target_bytes = chunk0 + chunk1_new + chunk2
+    dest = tmp_path / "patch.MPQ"
+    dest.write_bytes(local_bytes)
+
+    chunks = [
+        {
+            "offset": 0,
+            "size": 100,
+            "sha256": hashlib.sha256(chunk0).hexdigest(),
+        },
+        {
+            "offset": 100,
+            "size": 100,
+            "sha256": hashlib.sha256(chunk1_new).hexdigest(),
+        },
+        {
+            "offset": 200,
+            "size": 100,
+            "sha256": hashlib.sha256(chunk2).hexdigest(),
+        },
+    ]
+    target_sha256 = hashlib.sha256(target_bytes).hexdigest()
+
+    range_requests = []
+
+    class _RangeClient:
+        def stream(self, method, url, headers=None, **kw):
+            range_hdr = (headers or {}).get("Range", "")
+            range_requests.append(range_hdr)
+            if range_hdr == "bytes=100-199":
+                return _FakeHttpxStream(chunk1_new, status_code=206)
+            return _FakeHttpxStream(b"", status_code=404)
+
+        def close(self):
+            pass
+
+    dispatcher = EventDispatcher()
+    res = http_mod.download_delta_chunks(
+        "https://launcher.test/patch.MPQ",
+        str(dest),
+        len(target_bytes),
+        target_sha256,
+        chunks,
+        client=_RangeClient(),
+        dispatcher=dispatcher,
+    )
+    assert res == target_sha256.upper()
+    assert dest.read_bytes() == target_bytes
+    assert range_requests == ["bytes=100-199"]
+
+
+def test_download_delta_chunks_all_matching(tmp_path):
+    """When all chunks match, return SHA immediately without HTTP requests."""
+    import hashlib
+
+    import nostalgia_launcher.services.update.http as http_mod
+
+    payload = b"hello world" * 10
+    dest = tmp_path / "match.bin"
+    dest.write_bytes(payload)
+    sha = hashlib.sha256(payload).hexdigest()
+    chunks = [{"offset": 0, "size": len(payload), "sha256": sha}]
+
+    class _FailClient:
+        def stream(self, *a, **k):
+            raise AssertionError("Should not make HTTP requests")
+
+    res = http_mod.download_delta_chunks(
+        "https://launcher.test/match.bin",
+        str(dest),
+        len(payload),
+        sha,
+        chunks,
+        client=_FailClient(),
+    )
+    assert res == sha.upper()
+
+
+def test_download_delta_chunks_falls_back_when_low_reusable(tmp_path):
+    """If reusable bytes < 10% of total, returns None for full fallback."""
+    import hashlib
+
+    import nostalgia_launcher.services.update.http as http_mod
+
+    dest = tmp_path / "low.bin"
+    dest.write_bytes(b"Z" * 100)
+    target = b"A" * 5 + b"B" * 95
+    chunks = [
+        {
+            "offset": 0,
+            "size": 5,
+            "sha256": hashlib.sha256(b"A" * 5).hexdigest(),
+        },
+        {
+            "offset": 5,
+            "size": 95,
+            "sha256": hashlib.sha256(b"B" * 95).hexdigest(),
+        },
+    ]
+    res = http_mod.download_delta_chunks(
+        "https://launcher.test/low.bin",
+        str(dest),
+        len(target),
+        hashlib.sha256(target).hexdigest(),
+        chunks,
+    )
+    assert res is None
+
+
+def test_download_delta_chunks_falls_back_on_server_status_not_206(tmp_path):
+    """If server responds with non-206 (e.g. 200 or 500), returns None."""
+    import hashlib
+
+    import nostalgia_launcher.services.update.http as http_mod
+
+    chunk0 = b"A" * 100
+    chunk1_new = b"B" * 100
+    dest = tmp_path / "f.bin"
+    dest.write_bytes(chunk0 + b"old" * 33 + b"o")
+    chunks = [
+        {
+            "offset": 0,
+            "size": 100,
+            "sha256": hashlib.sha256(chunk0).hexdigest(),
+        },
+        {
+            "offset": 100,
+            "size": 100,
+            "sha256": hashlib.sha256(chunk1_new).hexdigest(),
+        },
+    ]
+
+    class _Status200Client:
+        def stream(self, *a, **k):
+            return _FakeHttpxStream(chunk1_new, status_code=200)
+
+        def close(self):
+            pass
+
+    res = http_mod.download_delta_chunks(
+        "https://launcher.test/f.bin",
+        str(dest),
+        200,
+        hashlib.sha256(chunk0 + chunk1_new).hexdigest(),
+        chunks,
+        client=_Status200Client(),
+    )
+    assert res is None
+    # Destination must remain untouched
+    assert dest.read_bytes() == chunk0 + b"old" * 33 + b"o"
+
+
+def test_download_delta_chunks_falls_back_on_chunk_hash_mismatch(tmp_path):
+    """If downloaded range data fails chunk SHA verification, returns None."""
+    import hashlib
+
+    import nostalgia_launcher.services.update.http as http_mod
+
+    chunk0 = b"A" * 100
+    chunk1_new = b"B" * 100
+    dest = tmp_path / "bad.bin"
+    dest.write_bytes(chunk0 + b"old" * 33 + b"o")
+    chunks = [
+        {
+            "offset": 0,
+            "size": 100,
+            "sha256": hashlib.sha256(chunk0).hexdigest(),
+        },
+        {
+            "offset": 100,
+            "size": 100,
+            "sha256": hashlib.sha256(chunk1_new).hexdigest(),
+        },
+    ]
+
+    class _CorruptRangeClient:
+        def stream(self, *a, **k):
+            return _FakeHttpxStream(
+                b"corrupt!" * 12 + b"xxxx", status_code=206
+            )
+
+        def close(self):
+            pass
+
+    res = http_mod.download_delta_chunks(
+        "https://launcher.test/bad.bin",
+        str(dest),
+        200,
+        hashlib.sha256(chunk0 + chunk1_new).hexdigest(),
+        chunks,
+        client=_CorruptRangeClient(),
+    )
+    assert res is None
+    assert dest.read_bytes() == chunk0 + b"old" * 33 + b"o"
+
+
 def test_download_backoff_is_cancellable(tmp_path):
     """Cancel during retry backoff returns promptly (no 10 s hang)."""
     import time

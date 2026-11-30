@@ -857,8 +857,6 @@ def _install_archive_bytes(
         return installed_names
     if folder in by_name or any(p == "" for _n, p in discovered):
         # Already renamed above into `folder` and verified there.
-        for name in installed_names:
-            validate_toc_contents(os.path.join(addons_path(client_dir), name))
         return installed_names
     # contains-dirs repo that does not ship the folder, and no pack
     # fallback requested: the catalog row names the wrong install

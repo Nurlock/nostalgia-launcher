@@ -657,29 +657,25 @@ def fetch_url_catalog(
     config file ({"<kind>_catalog_cache": {"timestamp": epoch,
     "catalog": [...]}}).
 
-    The multi-registry "addons" kind instead persists a per-URL map
+    The multi-registry "addons" kind persists a per-URL map instead
     ({"<kind>_catalog_cache": {url: {"timestamp", "catalog"}}}) so each
     registry keeps its own entry and one URL's refresh or failure never
     clobbers another's.
 
     Non-forced calls never hit the network when a cached copy exists, and
     return None (→ an empty registry) when there is none yet, so a first run
-    is fully offline-safe.     Forced calls always fetch and raise when the URL
+    is fully offline-safe. Forced calls always fetch and raise when the URL
     is unset or the network fails with nothing cached.
-
-    The ``urlopen`` hook (default `secure_urlopen`) exists so callers
-    with their own network seam — e.g. the addons fetcher, whose tests
-    patch ``addons.secure_urlopen`` — can route the fetch through it
-    without mutating shared module state.
     """
     opener = urlopen or secure_urlopen
     now = time.time()
     key = f"{kind}_catalog_cache"
-    if kind == "addons":
-        return _fetch_per_url_catalog(
-            key, kind, validator, url, force=force, now=now, urlopen=opener
-        )
-    entry = config_store.load_config().get(key)
+    per_url = kind == "addons"
+
+    stored = config_store.load_config().get(key)
+    if not isinstance(stored, dict):
+        stored = {}
+    entry = stored.get(url) if per_url else stored
     if not isinstance(entry, dict):
         entry = {}
     cached = entry.get("catalog")
@@ -702,58 +698,17 @@ def fetch_url_catalog(
         cleaned = _validate_entry_safe(e, validator, kind)
         if cleaned is not None:
             validated.append(cleaned)
-    config_store.update_config(
-        lambda c: c.__setitem__(key, {"timestamp": now, "catalog": validated})
-    )
-    return validated
-
-
-def _fetch_per_url_catalog(
-    key: str,
-    kind: str,
-    validator,
-    url: str,
-    *,
-    force: bool,
-    now: float,
-    urlopen=None,
-) -> list | None:
-    """Per-URL variant of `fetch_url_catalog` for multi-registry kinds:
-    each URL keeps its own ``{"timestamp", "catalog"}`` record under the
-    shared cache map, so one registry's refresh or failure never touches
-    another's. Same force/cached/raise contract, scoped to ``url``."""
-    opener = urlopen or secure_urlopen
-    stored = config_store.load_config().get(key)
-    if not isinstance(stored, dict):
-        stored = {}
-    sub = stored.get(url)
-    if not isinstance(sub, dict):
-        sub = {}
-    cached = sub.get("catalog")
-    if not force:
-        return cached if cached is not None else None
-    if not url:
-        raise RuntimeError(
-            f"{kind.capitalize()} catalog URL is not configured."
+    payload = {"timestamp": now, "catalog": validated}
+    if per_url:
+        config_store.update_config(
+            lambda c, k=key, u=url, p=payload: c.setdefault(k, {}).__setitem__(
+                u, p
+            )
         )
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": UA})
-        with opener(req, timeout=10) as r:
-            raw = json.loads(read_capped(r, 2 * 1024 * 1024))
-    except Exception:
-        if cached is not None:
-            return cached
-        raise
-    validated = []
-    for e in raw if isinstance(raw, list) else []:
-        cleaned = _validate_entry_safe(e, validator, kind)
-        if cleaned is not None:
-            validated.append(cleaned)
-    config_store.update_config(
-        lambda c, k=key, u=url, v=validated, t=now: c.setdefault(
-            k, {}
-        ).__setitem__(u, {"timestamp": t, "catalog": v})
-    )
+    else:
+        config_store.update_config(
+            lambda c, k=key, p=payload: c.__setitem__(k, p)
+        )
     return validated
 
 

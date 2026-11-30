@@ -90,10 +90,14 @@ def apply_confirmed_out_dir(path: str, out_dir: str) -> bool:
     with _CONFIG_LOCK:
         try:
             with open(path, encoding="utf-8") as f:
-                cfg = json.load(f)
+                loaded = json.load(f)
+            cfg = loaded if isinstance(loaded, dict) else {}
         except FileNotFoundError:
             cfg = {}
-        except Exception as e:
+        except ValueError as e:
+            sys.stderr.write(f"[config] corrupt JSON in {path}: {e}\n")
+            cfg = {}
+        except OSError as e:
             sys.stderr.write(f"[config] failed to read {path}: {e}\n")
             return False
         cfg["out_dir"] = out_val

@@ -1232,3 +1232,10 @@ def test_download_manifest_rejects_mod_without_type():
         is None
     )
     assert "server.download.manifest.routes[0].type" in launcher.config_error()
+
+
+def test_addons_registry_urls_empty_when_neither_set():
+    cfg = _config({"server": {"url": "https://srv.example"}})
+    assert cfg is not None
+    assert cfg.addons_registry_url == ""
+    assert cfg.addons_registry_urls == []

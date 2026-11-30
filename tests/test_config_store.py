@@ -154,3 +154,16 @@ def test_save_config_creates_parent_dir(tmp_path):
     assert cfg.exists()
     assert config_store.load_config() == {"a": 1}
     config_store.configure("", "")
+
+
+def test_apply_confirmed_out_dir_recovers_corrupt_json(tmp_path):
+    """A corrupt profile state JSON resets cleanly instead of returning False."""
+    other = tmp_path / "other" / "state.json"
+    other.parent.mkdir()
+    other.write_text("{broken json", encoding="utf-8")
+    assert (
+        config_store.apply_confirmed_out_dir(str(other), "/games/wow") is True
+    )
+    saved = json.loads(other.read_text(encoding="utf-8"))
+    assert saved["out_dir"].replace("\\", "/") == "/games/wow"
+    assert saved["out_dir_user_set"] is True

@@ -523,7 +523,9 @@ def _derive(data: dict[str, object]) -> LauncherConfig:
             if https:
                 addons_registry_urls.append(https)
     if not addons_registry_urls:
-        addons_registry_urls = [addons_registry_url]
+        addons_registry_urls = (
+            [addons_registry_url] if addons_registry_url else []
+        )
 
     raw_theme = data.get("theme")
     theme = raw_theme if isinstance(raw_theme, dict) else None

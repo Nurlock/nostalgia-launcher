@@ -203,8 +203,6 @@ def DownloadSource(
     torrent_url: str | None = None,
     fallback_url: str = "",
     torrent_magnet: str | None = None,
-    *args,
-    **kwargs,
 ) -> ServerDownloadScenarios:
     """Compatibility factory constructing scenarios directly."""
     initial: InitialDownloadScenario = None

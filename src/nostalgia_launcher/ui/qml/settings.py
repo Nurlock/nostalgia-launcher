@@ -230,7 +230,9 @@ class SettingsModel(QObject):
 
     @Slot(str)
     def setGameFolder(self, path: str) -> None:
-        if self._call("set_path", path):
+        from .viewmodels import local_path_from_url
+
+        if self._call("set_path", local_path_from_url(path)):
             self.refresh()
 
     @Slot()

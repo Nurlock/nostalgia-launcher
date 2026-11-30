@@ -183,4 +183,6 @@ class LinuxModel(QObject):
 
     @Slot(str)
     def applyUmuPath(self, value: str) -> None:
-        self._call("umu_path", value)
+        from .viewmodels import local_path_from_url
+
+        self._call("umu_path", local_path_from_url(value))

@@ -381,7 +381,7 @@ Dialog {
         id: folderPicker
         objectName: "qmlSettingsFolderPicker"
         title: "Select game client folder"
-        onAccepted: if (settingsModel) settingsModel.setGameFolder(selectedFolder.toString().replace(/^file:\/\//, ""))
+        onAccepted: if (settingsModel) settingsModel.setGameFolder(selectedFolder.toString())
     }
 
     MessageDialog {

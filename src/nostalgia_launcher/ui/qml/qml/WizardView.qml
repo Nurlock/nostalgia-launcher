@@ -294,12 +294,12 @@ Dialog {
         title: "Select launcher configuration"
         fileMode: FileDialog.OpenFile
         nameFilters: ["Launcher configuration (*.json)"]
-        onAccepted: wizard.setPath(currentFile.toString().replace(/^file:\/\//, ""))
+        onAccepted: wizard.setPath(currentFile.toString())
     }
 
     FolderDialog {
         id: folderPicker
         title: "Select game client folder"
-        onAccepted: wizard.setFolder(selectedFolder.toString().replace(/^file:\/\//, ""))
+        onAccepted: wizard.setFolder(selectedFolder.toString())
     }
 }

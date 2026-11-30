@@ -682,14 +682,26 @@ class UpdateViewState(QObject):
             self.progressChanged.emit()
         if event.current_file or event.label:
             self._set_file(event.current_file or event.label)
+        if (
+            event.phase == "Downloading"
+            and not event.speed
+            and self._speed != "-"
+        ):
+            speed_str = self._speed
+        else:
+            speed_str = fmt_speed(event.speed) if event.speed else "-"
         self._set_stats(
             event.transport or "-",
             (
                 f"{fmt_size(event.downloaded)} / {fmt_size(event.total)}"
                 if event.total
-                else f"{event.value * 100:.0f}%"
+                else (
+                    fmt_size(event.downloaded)
+                    if event.downloaded
+                    else f"{event.value * 100:.0f}%"
+                )
             ),
-            fmt_speed(event.speed) if event.speed else "-",
+            speed_str,
             str(event.peers) if event.peers else "-",
         )
         if event.current_file and "/" in event.current_file:

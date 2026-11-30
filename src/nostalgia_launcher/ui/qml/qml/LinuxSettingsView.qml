@@ -202,6 +202,6 @@ Dialog {
         id: umuPicker
         title: "Select umu-run binary"
         fileMode: FileDialog.OpenFile
-        onAccepted: linuxModel.applyUmuPath(currentFile.toString().replace(/^file:\/\//, ""))
+        onAccepted: linuxModel.applyUmuPath(currentFile.toString())
     }
 }

@@ -179,15 +179,20 @@ class WizardModel(QObject):
 
     @Slot(str)
     def setPath(self, path: str) -> None:
-        self._path = path
-        if path.strip():
+        from .viewmodels import local_path_from_url
+
+        cleaned = local_path_from_url(path)
+        self._path = cleaned
+        if cleaned.strip():
             self._source = "file"
         self._error = ""
         self.changed.emit()
 
     @Slot(str)
     def setFolder(self, folder: str) -> None:
-        self._folder = folder
+        from .viewmodels import local_path_from_url
+
+        self._folder = local_path_from_url(folder)
         self._error = ""
         self.changed.emit()
 

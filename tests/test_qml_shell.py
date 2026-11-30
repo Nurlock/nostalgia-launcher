@@ -486,3 +486,38 @@ def test_primary_action_dispatches_download_for_empty_fallback_server(
         launcher.reset()
 
 
+def test_local_path_from_url_handles_windows_drives_and_spaces(qapp):
+    """QML FileDialog/FolderDialog URLs decode spaces and strip leading slashes
+    before Windows drive letters."""
+    from nostalgia_launcher.ui.qml.linux import LinuxModel
+    from nostalgia_launcher.ui.qml.settings import SettingsModel
+    from nostalgia_launcher.ui.qml.viewmodels import local_path_from_url
+    from nostalgia_launcher.ui.qml.wizard import WizardModel
+
+    assert local_path_from_url("file:///C:/Program%20Files/WoW") == (
+        "C:/Program Files/WoW"
+    )
+    assert local_path_from_url("file:///home/user/My%20Games/WoW") == (
+        "/home/user/My Games/WoW"
+    )
+    assert local_path_from_url("/plain/path") == "/plain/path"
+
+    seen: list[tuple[str, str]] = []
+    sm = SettingsModel()
+    sm.set_handlers(set_path=lambda p: seen.append(("settings", p)) or True)
+    sm.setGameFolder("file:///D:/My%20WoW/Client")
+
+    wm = WizardModel()
+    wm.setPath("file:///C:/Users/Alice%20B/config.json")
+    wm.setFolder("file:///D:/My%20WoW/Install")
+
+    lm = LinuxModel()
+    lm.set_handlers(umu_path=lambda p: seen.append(("umu", p)))
+    lm.applyUmuPath("file:///opt/umu%20bin/umu-run")
+
+    assert seen == [
+        ("settings", "D:/My WoW/Client"),
+        ("umu", "/opt/umu bin/umu-run"),
+    ]
+    assert wm.property("configPath") == "C:/Users/Alice B/config.json"
+    assert wm.property("folder") == "D:/My WoW/Install"

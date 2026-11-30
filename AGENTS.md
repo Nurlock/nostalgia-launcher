@@ -12,7 +12,6 @@ Read the relevant guide before touching that area:
 | `docs/agents-packaging.md` | PyInstaller specs, AppImage/DMG, CI/CD, version bumps |
 | `docs/agents-ui.md` | `ui/qml/` — views, view-models, theme tokens |
 | `docs/bittorrent-notes.md` | libtorrent pitfalls P1–P10 |
-| `docs/codebase-review.md` | verified map (file:line) |
 
 Keep AGENTS.md compact and put details in the guides.
 
@@ -40,7 +39,7 @@ Git wrapper blocks `git commit --no-verify` / `git push --no-verify`; use `pytho
 
 - **Entry points:** the `nostalgia-launcher` console script and `python -m nostalgia_launcher` both reach `cli.main()`; the PyInstaller specs freeze `packaging/pyinstaller_entry.py` instead (relative imports break if `cli.py` is the frozen script). The QML shell (`NOSTALGIA_UI_BACKEND=qml`) is the only GUI backend since the widget tree was removed.
 - **Imports:** relative inside `src/nostalgia_launcher/`; tests use `nostalgia_launcher.*` absolute. Monkeypatch by full dotted path (e.g. `"nostalgia_launcher.services.umu.launch"`).
-- **Layering:** `core/`, `services/`, `controllers/`, `state/` stay PySide6-free (tests import without Qt). Qt lives in `ui/` only (`qml/` view-models, `bridge.py`, `theme.py`, `metrics.py`, `app_lock_qt.py`, `relaunch.py`); keep Qt imports inside functions where a module must stay importable without Qt.
+- **Layering:** `core/`, `services/`, `controllers/`, `state/` stay PySide6-free (tests import without Qt). Qt lives in `ui/` only (`qml/` view-models, `bridge.py`, `theme.py`, `app_lock_qt.py`, `relaunch.py`); keep Qt imports inside functions where a module must stay importable without Qt.
 - **Profiles:** one active profile per process, pinned at `cli.main()` via `profiles.activate()`. All per-user artifacts through `profiles.active()` — never `config_dir()/...` directly. One profile per server, named after it (`profile_name_for` + `unique_name`; no reserved default — empty registry opens the import wizard). Unknown `--profile` exit 2 (zero profiles wizards instead); busy store lock exit 6; second same-profile launch forwards `{"op":"raise"}` exit 0. Switch = confirm → persist pointer → detached relaunch via `ui/relaunch.py::switch_profile` only.
 - **Config:** no hardcoded endpoints. `core/launcher.py` validates `nostalgia_launcher.json`; missing/invalid with no `--launcher-config` opens first-launch wizard (`ui/qml/wizard.py` → `launcher.validate_path()`), explicit bad `--launcher-config` is hard error. `server.download.http.manifest/client` hard-removed — only `http.fallback` (single zip) + `torrent.{torrent_url,magnet}` + the optional `download.manifest` overlay block.
 - **Client version:** `server.client_version` is a pinned enum (`ALLOWED_CLIENT_VERSIONS` = `1.12.1`/`2.4.3`/`3.3.5a`, default `1.12.1`); declarative source is `launcher.client_version()` — `filesystem.get_client_version(out_dir)` is a shim kept for call-site compatibility. `platform_support.server_games_dir(name, client_version)` is flavor-aware (`VanillaWoW`/`TbcWoW`/`WrathWoW`); thread `client_version` into `default_game_folder()` suggestions.

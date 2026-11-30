@@ -21,7 +21,7 @@ src/nostalgia_launcher/
   services/       # catalog, addons, mods, news, realm/Config.wtf seeding, update_backend, self_update
   controllers/    # update, news, mods, addons, settings (toolkit-agnostic)
   state/          # models.py (state dataclasses), events.py (dispatcher)
-  ui/             # bridge, theme, metrics, relaunch + qml/ (app, view-models, views)
+  ui/             # bridge, theme, relaunch + qml/ (app, view-models, views)
 ```
 
 ### Architecture rules

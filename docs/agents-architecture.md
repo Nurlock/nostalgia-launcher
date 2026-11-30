@@ -13,7 +13,7 @@ src/nostalgia_launcher/
   services/       # catalog, addons, mods, assets, news, realm/Config.wtf seeding, self_update, umu, logo, mpq, config_import, update_backend/, sources/
   controllers/    # update, news, mods, assets, addons, settings (toolkit-agnostic)
   state/          # models.py (state dataclasses), events.py (dispatcher)
-  ui/             # bridge, theme, metrics, relaunch, app_lock_qt + qml/ (app, view-models, qml/)
+  ui/             # bridge, theme, relaunch, app_lock_qt + qml/ (app, view-models, qml/)
 ```
 
 - Config discovery: `launcher.discover_path()` looks next to the exe when
@@ -257,19 +257,6 @@ the QLocalServer guard remains authoritative there.
   SHA-1 computed on the fly and install via temp-file + rename. A
   game-folder change wipes the `"assets"`/`"asset_probe_cache"` config keys
   alongside mods/addons records.
-- **Data/ MPQ scanner**: `services/mpq.py` classifies every MPQ under the
-  client's ``Data/`` tree for a caller-provided game version (no
-  auto-detection): **stock** (per-version Blizzard archive tables —
-  patch-chain names incl. locale `{L}` and numbered `{N}` patterns,
-  deliberately inclusive), **custom_managed** (non-stock but matching an
-  assets-registry `dest`, by full path or basename) or
-  **custom_foreign** (untracked). Read-only except
-  `remove_custom_mpq`, which refuses anything outside `Data/`;
-  `Data/Cache` is skipped. Surfaced inside the ASSETS tab
-  (`ui/qml/qml/ContentView.qml` extras block): the model re-scans on every
-  refresh (init,
-  AssetsLoaded, apply completion) for the version picked in its header
-  combo, and offers confirmed per-row removal of foreign files.
 - **realmlist.wtf**: `services/tweaks.write_realmlist_wtf(client_dir)`
   writes `SET realmlist <server.realm>` (value sanitized, unquoted) into the client root wherever a
   fresh `WTF/Config.wtf` is seeded (verify with overwrite/missing config,
@@ -281,8 +268,7 @@ the QLocalServer guard remains authoritative there.
   independently (persisted in `AddonsState.sections_open`, new titles
   default open). There is deliberately no per-row "Up to date" label — the
   categories carry that meaning; stale rows keep their gold clickable
-  "Update" action. The row website-link glyph (⧉, shared with MODS via
-  `list_panel.add_row_link`) is sized by the `PT_LINK_ICON` metrics token.
+  "Update" action. The row website-link glyph (⧉) follows theme font tokens.
   `services/addons.addon_remote_sha()` refuses any git URL whose host is
   outside `ADDON_GIT_HOSTS` before opening an API connection or spawning
   `git ls-remote`.

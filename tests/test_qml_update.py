@@ -199,6 +199,49 @@ def test_progress_sets_phase_and_stats(state):
     assert state.property("speedText") != "-"
 
 
+def test_download_speed_does_not_blink_to_dash(state):
+    """During Downloading, speed does not glitch to '-' on zero-speed tick."""
+    state.on_progress(
+        _progress(
+            value=0.5,
+            phase="Downloading",
+            transport="HTTP",
+            current_file="a.bin",
+            downloaded=100,
+            total=200,
+            speed=500000.0,
+        )
+    )
+    initial_speed = state.property("speedText")
+    assert initial_speed != "-"
+
+    # Intermediate event in Downloading phase with speed=0.0
+    state.on_progress(
+        _progress(
+            value=0.55,
+            phase="Downloading",
+            transport="HTTP",
+            current_file="a.bin",
+            downloaded=110,
+            total=200,
+            speed=0.0,
+        )
+    )
+    assert state.property("speedText") == initial_speed
+
+    # But changing phase to Verifying resets speedText to '-'
+    state.on_progress(
+        _progress(
+            value=0.0,
+            phase="Verifying",
+            transport="HTTP",
+            current_file="a.bin",
+            speed=0.0,
+        )
+    )
+    assert state.property("speedText") == "-"
+
+
 def test_progress_label_falls_back_to_working(state):
     state.on_progress(_progress(value=0.1, label="Crunching"))
     assert state.property("phaseText") == "Working"

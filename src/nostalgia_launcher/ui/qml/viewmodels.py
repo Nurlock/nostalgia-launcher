@@ -773,3 +773,28 @@ class UpdateViewState(QObject):
             self._speed = speed
             self._peers = peers
             self.statsChanged.emit()
+
+
+def local_path_from_url(raw: str) -> str:
+    """Convert a QML FileDialog/FolderDialog ``file://`` URL to a local path.
+
+    Plain filesystem paths pass through untouched; Windows
+    ``file:///C:/...`` URLs strip the extra slash before the drive letter
+    and percent-encoded sequences (such as ``%20``) are decoded via ``QUrl``.
+    """
+    from PySide6.QtCore import QUrl
+
+    text = raw or ""
+    if not text:
+        return ""
+    if text.startswith("file:"):
+        local = QUrl(text).toLocalFile()
+        if (
+            len(local) >= 3
+            and local[0] == "/"
+            and local[1].isalpha()
+            and local[2] == ":"
+        ):
+            return local[1:]
+        return local or text
+    return text

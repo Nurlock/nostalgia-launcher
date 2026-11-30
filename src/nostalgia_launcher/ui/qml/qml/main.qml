@@ -19,7 +19,7 @@ ApplicationWindow {
     id: root
     objectName: "qmlMainWindow"
     visible: false
-    // ponytail: mirrors metrics.initial_window_size (92% cap, 560x420 floor).
+    // 92% cap of screen, 560x420 minimum floor.
     width: Math.min(1000, Screen.desktopAvailableWidth * 0.92)
     height: Math.min(700, Screen.desktopAvailableHeight * 0.92)
     minimumWidth: 560

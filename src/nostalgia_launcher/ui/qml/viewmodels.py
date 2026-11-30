@@ -197,7 +197,7 @@ class LauncherState(QObject):
 class ThemeBridge(QObject):
     """Palette slots for QML (`appTheme.colors["C_GOLD"]`, `appTheme.themed`).
 
-    `appTheme.fonts` mirrors `ui.metrics` PT_* tokens so QML point sizes
+    `appTheme.fonts` carries the named font token sizes used across QML views
     stay on one ladder instead of drifting as ad hoc literals."""
 
     FONTS = {

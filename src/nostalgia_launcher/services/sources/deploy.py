@@ -19,13 +19,19 @@ disk (the archives themselves are capped by the fetch layer).
 import io
 import os
 import shutil
+import stat
 import sys
 import zipfile
 
 from ...core.filesystem import rmtree_force
 from ...core.log_sink import log
 from ...core.process_env import clean_system_env
-from ...core.safety import safe_destination, safe_relative_path
+from ...core.safety import (
+    copy_capped,
+    safe_destination,
+    safe_open_write,
+    safe_relative_path,
+)
 
 # Per-member uncompressed ceiling: far above any legitimate game file,
 # far below disk-filling territory.
@@ -367,10 +373,10 @@ def unpack_folder(data: bytes, dest_root: str) -> None:
     unpack_prefix(data, "", dest_root)
 
 
-def unpack_flat_prefix(data: bytes, prefix: str, dest_root: str) -> None:
-    """Like unpack_prefix but for prebuilt zips whose members sit at the
-    archive root (no "<repo>-<sha>/" wrapper to strip). Same traversal
-    guards + atomic replace."""
+def _unpack_zip_prefix(
+    data: bytes, prefix: str, dest_root: str, *, strip_top: bool
+) -> None:
+    """Shared bounded ZIP unpacker for ``unpack_prefix`` / ``unpack_flat_prefix``."""
     wanted = [
         p for p in prefix.replace("\\", "/").split("/") if p not in ("", ".")
     ]
@@ -379,24 +385,37 @@ def unpack_flat_prefix(data: bytes, prefix: str, dest_root: str) -> None:
     tmp_root = dest_root + ".tmp_install"
     if os.path.isdir(tmp_root):
         rmtree_force(tmp_root)
+    max_total = _MAX_MEMBER_BYTES * 4
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
             total_written = 0
             for info in zf.infolist():
                 if info.is_dir():
                     continue
+                mode = (info.external_attr >> 16) & 0o777777
+                if mode and stat.S_ISLNK(mode):
+                    raise RuntimeError(
+                        f"unsafe zip entry (symlink): {info.filename}"
+                    )
+                if mode and (mode & 0o170000) and not stat.S_ISREG(mode):
+                    raise RuntimeError(
+                        f"unsafe zip entry (special file): {info.filename}"
+                    )
                 if info.file_size > _MAX_MEMBER_BYTES:
                     log(
                         f"  Warning: {info.filename} exceeds the "
                         "extraction size cap, skipping"
                     )
                     continue
-                total_written += info.file_size
-                if total_written > _MAX_MEMBER_BYTES * 4:
+                if total_written + info.file_size > max_total:
                     raise RuntimeError(
                         "archive exceeds the total extraction budget"
                     )
-                parts = _flat_parts(info.filename)
+                parts = (
+                    _stripped_parts(info.filename)
+                    if strip_top
+                    else _flat_parts(info.filename)
+                )
                 if not parts or ".." in parts:
                     continue
                 if wanted and (
@@ -409,14 +428,31 @@ def unpack_flat_prefix(data: bytes, prefix: str, dest_root: str) -> None:
                 except RuntimeError as e:
                     log(f"  Warning: skipping {info.filename}: {e}")
                     continue
-                with zf.open(info) as src, open(target, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
+                member_cap = min(_MAX_MEMBER_BYTES, max_total - total_written)
+                with safe_open_write(target) as dst, zf.open(info) as src:
+                    total_written += copy_capped(
+                        src,
+                        dst,
+                        member_cap,
+                        "archive exceeds the total extraction budget",
+                    )
         if os.path.isdir(dest_root):
             rmtree_force(dest_root)
         os.replace(tmp_root, dest_root)
-    except Exception:
-        rmtree_force(tmp_root)
+    except BaseException:
+        if os.path.isdir(tmp_root):
+            try:
+                rmtree_force(tmp_root)
+            except Exception:
+                pass
         raise
+
+
+def unpack_flat_prefix(data: bytes, prefix: str, dest_root: str) -> None:
+    """Like unpack_prefix but for prebuilt zips whose members sit at the
+    archive root (no "<repo>-<sha>/" wrapper to strip). Same traversal
+    guards + atomic replace."""
+    _unpack_zip_prefix(data, prefix, dest_root, strip_top=False)
 
 
 def _flat_parts(filename: str) -> list[str]:
@@ -436,53 +472,4 @@ def unpack_prefix(data: bytes, prefix: str, dest_root: str) -> None:
     Interface/AddOns/<folder> without dragging the whole tree along. Same
     traversal guards + atomic replace as unpack_folder.
     """
-    wanted = [
-        p for p in prefix.replace("\\", "/").split("/") if p not in ("", ".")
-    ]
-    if ".." in wanted:
-        raise RuntimeError(f"Refusing unsafe unpack prefix: {prefix!r}")
-    tmp_root = dest_root + ".tmp_install"
-    if os.path.isdir(tmp_root):
-        rmtree_force(tmp_root)
-    try:
-        with zipfile.ZipFile(io.BytesIO(data)) as zf:
-            total_written = 0
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                if info.file_size > _MAX_MEMBER_BYTES:
-                    log(
-                        f"  Warning: {info.filename} exceeds the "
-                        "extraction size cap, skipping"
-                    )
-                    continue
-                total_written += info.file_size
-                if total_written > _MAX_MEMBER_BYTES * 4:
-                    raise RuntimeError(
-                        "archive exceeds the total extraction budget"
-                    )
-                parts = _stripped_parts(info.filename)
-                if not parts or ".." in parts:
-                    continue
-                if wanted and (
-                    len(parts) <= len(wanted) or parts[: len(wanted)] != wanted
-                ):
-                    continue
-                rel = os.path.join(*parts[len(wanted) :])
-                try:
-                    target = _resolve_inside(tmp_root, rel)
-                except RuntimeError as e:
-                    log(f"  Warning: skipping {info.filename}: {e}")
-                    continue
-                with zf.open(info) as src, open(target, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-        if os.path.isdir(dest_root):
-            rmtree_force(dest_root)
-        os.replace(tmp_root, dest_root)
-    except BaseException:
-        if os.path.isdir(tmp_root):
-            try:
-                rmtree_force(tmp_root)
-            except Exception:
-                pass
-        raise
+    _unpack_zip_prefix(data, prefix, dest_root, strip_top=True)

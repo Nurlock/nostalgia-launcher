@@ -384,3 +384,69 @@ def test_extract_client_zip_total_budget(tmp_path):
             extract_mod._extract_zip(str(archive), str(out))
     finally:
         extract_mod._MAX_TOTAL_BYTES = orig
+
+
+def test_extract_zip_refuses_preexisting_symlink_target(tmp_path):
+    """Pre-existing symlink at extraction destination must never be followed
+    even on direct write (no unsafe open() fallback on ELOOP)."""
+    from nostalgia_launcher.core.safety import safe_open_write
+
+    out = tmp_path / "out"
+    out.mkdir()
+    victim = tmp_path / "victim.txt"
+    victim.write_bytes(b"SAFE")
+    link = out / "pwn.txt"
+    link.symlink_to(victim)
+    with pytest.raises(RuntimeError, match="symlink"):
+        safe_open_write(str(link))
+    archive = out / "c.zip"
+    _write_zip_file(str(archive), {"pwn.txt": b"OVERWRITTEN"})
+    with pytest.raises(RuntimeError, match="unsafe zip entry"):
+        extract_mod._extract_zip(str(archive), str(out))
+    assert victim.read_bytes() == b"SAFE"
+
+
+def test_extract_zip_enforces_streamed_budget_when_header_lies(
+    tmp_path, monkeypatch
+):
+    """A lying entry claiming 1 byte cannot stream past _MAX_TOTAL_BYTES."""
+    out = tmp_path / "out"
+    out.mkdir()
+    archive = out / "bomb.zip"
+    _write_zip_file(str(archive), {"big.bin": b"X"})
+    monkeypatch.setattr(extract_mod, "_MAX_TOTAL_BYTES", 10)
+    orig_ZipFile = extract_mod.zipfile.ZipFile
+
+    class BombZip(orig_ZipFile):
+        def open(self, info, *a, **k):
+            return io.BytesIO(b"X" * 64)
+
+    monkeypatch.setattr(extract_mod.zipfile, "ZipFile", BombZip)
+    with pytest.raises(RuntimeError, match="byte budget"):
+        extract_mod._extract_zip(str(archive), str(out))
+    assert not (out / "big.bin").exists()
+
+
+def test_deploy_unpack_prefix_enforces_streamed_budget_when_header_lies(
+    tmp_path, monkeypatch
+):
+    """unpack_prefix enforces streamed byte limit even when header lies."""
+    import zipfile as zmod
+
+    dest_root = tmp_path / "Interface" / "AddOns" / "TestAddon"
+    buf = io.BytesIO()
+    with zmod.ZipFile(buf, "w") as zf:
+        zf.writestr("TestAddon-master/big.lua", b"A")
+    monkeypatch.setattr(deploy, "_MAX_MEMBER_BYTES", 10)
+    orig_ZipFile = deploy.zipfile.ZipFile
+
+    class BombZip(orig_ZipFile):
+        def open(self, info, *a, **k):
+            return io.BytesIO(b"A" * 100)
+
+    monkeypatch.setattr(deploy.zipfile, "ZipFile", BombZip)
+    with pytest.raises(RuntimeError, match="total extraction budget"):
+        deploy.unpack_prefix(buf.getvalue(), "", str(dest_root))
+    assert not dest_root.exists()
+
+

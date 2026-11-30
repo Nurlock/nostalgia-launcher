@@ -194,6 +194,35 @@ def safe_destination(path: str, base: str) -> bool:
     return True
 
 
+def safe_open_write(target: str):
+    """Open ``target`` for binary writing without following symlinks.
+
+    Guards with both ``os.path.islink`` (for platforms without ``O_NOFOLLOW``)
+    and ``O_NOFOLLOW`` on POSIX, never falling back to a link-following open.
+    """
+    if os.path.islink(target):
+        raise RuntimeError(f"Refusing to overwrite symlink target: {target}")
+    flags = (
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = os.open(target, flags, 0o644)
+    return os.fdopen(fd, "wb")
+
+
+def copy_capped(src, dst, max_bytes: int, error_msg: str) -> int:
+    """Copy ``src`` to ``dst`` while enforcing a hard streamed byte limit."""
+    written = 0
+    while True:
+        chunk = src.read(65536)
+        if not chunk:
+            break
+        written += len(chunk)
+        if written > max_bytes:
+            raise RuntimeError(error_msg)
+        dst.write(chunk)
+    return written
+
+
 def safe_slug(s) -> str | None:
     """A repo owner/repo slug: printable ASCII letters, digits, . _ -."""
     if not isinstance(s, str):

@@ -8,13 +8,18 @@ successful client download (BitTorrent recovery or HTTP update) so the
 extraction step is uniform regardless of transport.
 """
 
+import errno
 import os
-import shutil
 import stat
 import zipfile
 
 from ...core.log_sink import log
-from ...core.safety import safe_destination, safe_relative_path
+from ...core.safety import (
+    copy_capped,
+    safe_destination,
+    safe_open_write,
+    safe_relative_path,
+)
 
 # Absolute ceiling on extracted client output: payloads hold multi-GB
 # MPQs, so no per-member cap applies here - only a sanity bound far
@@ -63,103 +68,120 @@ def _is_zip_unsafe_type(info: zipfile.ZipInfo) -> bool:
     return True
 
 
+def _is_entry_unsafe(kind: str, info, member: str) -> None:
+    """Raise RuntimeError if an archive entry is a symlink, hardlink, or special file."""
+    if kind == "zip":
+        if _is_zip_symlink(info):
+            raise RuntimeError(f"unsafe {kind} entry (symlink): {member}")
+        if _is_zip_unsafe_type(info):
+            raise RuntimeError(f"unsafe {kind} entry (special file): {member}")
+        return
+    try:
+        if info.is_symlink():
+            raise RuntimeError(f"unsafe {kind} entry (symlink): {member}")
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+    try:
+        is_hardlink = False
+        if hasattr(info, "is_hardlink"):
+            is_hardlink = info.is_hardlink()
+        elif hasattr(info, "is_hard_link"):
+            is_hardlink = info.is_hard_link()
+        if is_hardlink:
+            raise RuntimeError(f"unsafe {kind} entry (hardlink): {member}")
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+
+
+def _extract_archive_entries(kind: str, af, dest: str) -> None:
+    """Safely extract entries from an open ZipFile or RarFile into ``dest``."""
+    slip = "zip-slip" if kind == "zip" else "rar-slip"
+    total_written = 0
+    dest_real = os.path.realpath(dest)
+    for info in af.infolist():
+        member = info.filename
+        if "\x00" in member:
+            raise RuntimeError(f"unsafe {kind} entry ({slip}): {member}")
+        _is_entry_unsafe(kind, info, member)
+        norm = member.replace("\\", "/")
+        stripped = norm.rstrip("/")
+        if stripped == "" and norm != "":
+            raise RuntimeError(f"unsafe {kind} entry ({slip}): {member}")
+        if stripped and not safe_relative_path(stripped):
+            raise RuntimeError(f"unsafe {kind} entry ({slip}): {member}")
+        target = os.path.join(dest, norm)
+        if not safe_destination(target, dest):
+            raise RuntimeError(f"unsafe {kind} entry ({slip}): {member}")
+        is_dir = info.is_dir() or (
+            kind == "zip" and (norm.endswith("/") or not norm.strip())
+        )
+        if is_dir:
+            os.makedirs(target, exist_ok=True)
+            if not safe_destination(os.path.realpath(target), dest):
+                try:
+                    os.rmdir(target)
+                except Exception:
+                    pass
+                raise RuntimeError(
+                    f"unsafe {kind} entry (post-check): {member}"
+                )
+            continue
+
+        remaining = _MAX_TOTAL_BYTES - total_written
+        declared = getattr(info, "file_size", 0) or 0
+        if declared > remaining:
+            raise RuntimeError(
+                f"archive exceeds the {_MAX_TOTAL_BYTES} byte budget: {member}"
+            )
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+            parent_real = os.path.realpath(parent)
+            if parent_real != dest_real and not safe_destination(
+                parent_real, dest
+            ):
+                raise RuntimeError(
+                    f"unsafe {kind} entry (post-check parent): {member}"
+                )
+        try:
+            with safe_open_write(target) as dst, af.open(info) as src:
+                total_written += copy_capped(
+                    src,
+                    dst,
+                    remaining,
+                    f"archive exceeds the {_MAX_TOTAL_BYTES} byte budget:"
+                    f" {member}",
+                )
+        except OSError as e:
+            if e.errno == errno.ELOOP or os.path.islink(target):
+                raise RuntimeError(
+                    f"unsafe {kind} entry (symlink): {member}"
+                ) from None
+            raise
+        except Exception:
+            if not os.path.islink(target) and os.path.exists(target):
+                try:
+                    os.remove(target)
+                except Exception:
+                    pass
+            raise
+        if not safe_destination(os.path.realpath(target), dest):
+            try:
+                os.remove(target)
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"unsafe {kind} entry (post-check file): {member}"
+            )
+
+
 def _extract_zip(archive: str, dest: str) -> None:
     with zipfile.ZipFile(archive) as zf:
-        total_written = 0
-        for info in zf.infolist():
-            member = info.filename
-            if "\x00" in member:
-                raise RuntimeError(f"unsafe zip entry (zip-slip): {member}")
-            if _is_zip_symlink(info):
-                raise RuntimeError(f"unsafe zip entry (symlink): {member}")
-            if _is_zip_unsafe_type(info):
-                raise RuntimeError(
-                    f"unsafe zip entry (special file): {member}"
-                )
-            # Syntactic checks on the member name itself (empty segments,
-            # reserved names, drive letters) before filesystem containment.
-            norm = member.replace("\\", "/")
-            stripped = norm.rstrip("/")
-            if stripped == "" and norm != "":
-                raise RuntimeError(f"unsafe zip entry (zip-slip): {member}")
-            if stripped and not safe_relative_path(stripped):
-                raise RuntimeError(f"unsafe zip entry (zip-slip): {member}")
-            # ``ZipInfo.is_dir()`` is authoritative for directory entries.
-            is_dir = info.is_dir()
-            # Directory entries have trailing slash; strip for destination
-            # check but keep directory creation path.
-            target = os.path.join(dest, norm)
-            if not safe_destination(target, dest):
-                raise RuntimeError(f"unsafe zip entry (zip-slip): {member}")
-            # Pre-existing symlink parent escape is caught by safe_destination
-            # (realpath/commonpath) — also reject symlink/hardlink members
-            # above. Now extract manually without following symlinks.
-            # TOCTOU mitigation: verify containment again after creating
-            # parent dirs / file (parent could have been swapped between
-            # pre-check and write).
-            if is_dir:
-                os.makedirs(target, exist_ok=True)
-                # Post-create check for directory symlink escape
-                if not safe_destination(os.path.realpath(target), dest):
-                    try:
-                        os.rmdir(target)
-                    except Exception:
-                        pass
-                    raise RuntimeError(
-                        f"unsafe zip entry (post-check): {member}"
-                    )
-            elif norm.endswith("/") or not norm.strip():
-                os.makedirs(target, exist_ok=True)
-                if not safe_destination(os.path.realpath(target), dest):
-                    try:
-                        os.rmdir(target)
-                    except Exception:
-                        pass
-                    raise RuntimeError(
-                        f"unsafe zip entry (post-check): {member}"
-                    )
-            else:
-                total_written += info.file_size
-                if total_written > _MAX_TOTAL_BYTES:
-                    raise RuntimeError(
-                        f"archive exceeds the {_MAX_TOTAL_BYTES} byte budget:"
-                        f" {member}"
-                    )
-                parent = os.path.dirname(target)
-                if parent:
-                    os.makedirs(parent, exist_ok=True)
-                    parent_real = os.path.realpath(parent)
-                    # parent == dest is the normal root-level file case.
-                    if parent_real != os.path.realpath(
-                        dest
-                    ) and not safe_destination(parent_real, dest):
-                        raise RuntimeError(
-                            f"unsafe zip entry (post-check parent): {member}"
-                        )
-                # Use O_NOFOLLOW where available to avoid following symlink
-                try:
-                    fd = os.open(
-                        target,
-                        os.O_WRONLY
-                        | os.O_CREAT
-                        | os.O_TRUNC
-                        | getattr(os, "O_NOFOLLOW", 0),
-                        0o644,
-                    )
-                    with os.fdopen(fd, "wb") as dst, zf.open(info) as src:
-                        shutil.copyfileobj(src, dst)
-                except OSError:
-                    # Fallback if O_NOFOLLOW not supported
-                    with zf.open(info) as src, open(target, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
-                if not safe_destination(os.path.realpath(target), dest):
-                    try:
-                        os.remove(target)
-                    except Exception:
-                        pass
-                    raise RuntimeError(
-                        f"unsafe zip entry (post-check file): {member}"
-                    )
+        _extract_archive_entries("zip", zf, dest)
 
 
 def _extract_rar(archive: str, dest: str) -> None:
@@ -170,98 +192,7 @@ def _extract_rar(archive: str, dest: str) -> None:
             "rarfile is not installed; cannot extract .rar"
         ) from None
     with rarfile.RarFile(archive) as rf:  # type: ignore[attr-defined]
-        total_written = 0
-        for info in rf.infolist():
-            member = info.filename
-            if "\x00" in member:
-                raise RuntimeError(f"unsafe rar entry (rar-slip): {member}")
-            # Syntactic member check (empty segments, reserved, drive)
-            norm = member.replace("\\", "/")
-            stripped = norm.rstrip("/")
-            if stripped == "" and norm != "":
-                raise RuntimeError(f"unsafe rar entry (rar-slip): {member}")
-            if stripped and not safe_relative_path(stripped):
-                raise RuntimeError(f"unsafe rar entry (rar-slip): {member}")
-            # RarInfo symlink/hardlink detection
-            try:
-                if info.is_symlink():
-                    raise RuntimeError(f"unsafe rar entry (symlink): {member}")
-            except RuntimeError:
-                raise
-            except Exception:
-                pass
-            try:
-                is_hardlink = False
-                if hasattr(info, "is_hardlink"):
-                    is_hardlink = info.is_hardlink()
-                elif hasattr(info, "is_hard_link"):
-                    is_hardlink = info.is_hard_link()
-                if is_hardlink:
-                    raise RuntimeError(
-                        f"unsafe rar entry (hardlink): {member}"
-                    )
-            except RuntimeError:
-                raise
-            except Exception:
-                pass
-            if info.is_dir():
-                target = os.path.join(dest, norm)
-                if not safe_destination(target, dest):
-                    raise RuntimeError(
-                        f"unsafe rar entry (rar-slip): {member}"
-                    )
-                os.makedirs(target, exist_ok=True)
-                if not safe_destination(os.path.realpath(target), dest):
-                    try:
-                        os.rmdir(target)
-                    except Exception:
-                        pass
-                    raise RuntimeError(
-                        f"unsafe rar entry (post-check): {member}"
-                    )
-                continue
-            target = os.path.join(dest, norm)
-            total_written += info.file_size
-            if total_written > _MAX_TOTAL_BYTES:
-                raise RuntimeError(
-                    f"archive exceeds the {_MAX_TOTAL_BYTES} byte budget:"
-                    f" {member}"
-                )
-            if not safe_destination(target, dest):
-                raise RuntimeError(f"unsafe rar entry (rar-slip): {member}")
-            parent = os.path.dirname(target)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-                parent_real = os.path.realpath(parent)
-                # parent == dest is the normal root-level file case.
-                if parent_real != os.path.realpath(
-                    dest
-                ) and not safe_destination(parent_real, dest):
-                    raise RuntimeError(
-                        f"unsafe rar entry (post-check parent): {member}"
-                    )
-            try:
-                fd = os.open(
-                    target,
-                    os.O_WRONLY
-                    | os.O_CREAT
-                    | os.O_TRUNC
-                    | getattr(os, "O_NOFOLLOW", 0),
-                    0o644,
-                )
-                with os.fdopen(fd, "wb") as dst, rf.open(info) as src:
-                    shutil.copyfileobj(src, dst)
-            except OSError:
-                with rf.open(info) as src, open(target, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-            if not safe_destination(os.path.realpath(target), dest):
-                try:
-                    os.remove(target)
-                except Exception:
-                    pass
-                raise RuntimeError(
-                    f"unsafe rar entry (post-check file): {member}"
-                )
+        _extract_archive_entries("rar", rf, dest)
 
 
 def extract_client_payload(

@@ -459,15 +459,23 @@ class ModsController:
                                 f"{installed_ver} \u2192 {latest_ver}..."
                             )
                         )
-                        mods.uninstall_mod(mod, client_dir)
                         written = mods.install_mod(
                             mod, client_dir, release=mod_release
                         )
+                        old_files = state.get("installed_files") or []
+                        stale = [f for f in old_files if f not in set(written)]
+                        if stale:
+                            mods.remove_mod_files(stale, client_dir)
                         for dll in mods.registered_dlls(mod):
                             mods.add_dll(client_dir, dll)
+                        resolved_ver = (
+                            mod.pop("_resolved_version", None)
+                            or latest_ver
+                            or "unknown"
+                        )
                         mods_cfg[mid] = {
                             "enabled": True,
-                            "installed_version": latest_ver,
+                            "installed_version": resolved_ver,
                             "installed_files": written,
                             "error": None,
                         }
@@ -483,10 +491,7 @@ class ModsController:
                         LogMessage(f"  \u2717 {mod['name']}: {err}")
                     )
                     failed.append(mid)
-                    # A failed update already deleted the old files, but the
-                    # record keeps pointing at them: the filesystem-truth
-                    # check reports not-installed, so retry reinstalls
-                    # instead of silently dropping the mod.
+                    # Old files stay intact if install_mod raised before cleanup.
                     keep = (
                         state.get("installed_files") or []
                         if is_installed

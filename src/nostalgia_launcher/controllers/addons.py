@@ -1246,12 +1246,12 @@ class AddonsController:
             client, folders[0], url, wanted=list(folders)
         )
         record = {"source_type": "direct", "download_url": url}
-        for folder in installed:
+        if installed:
+            batch = {folder: record for folder in installed}
             config_store.update_config(
-                lambda c, f=folder, r=record: c.setdefault(
-                    "addons", {}
-                ).__setitem__(f, r)
+                lambda c, b=batch: c.setdefault("addons", {}).update(b)
             )
+        for folder in installed:
             self.state.errors.pop(folder, None)
             st_rec = self.state.addons.get(folder)
             if st_rec is None:
@@ -1308,12 +1308,12 @@ class AddonsController:
             client, folders[0], git, sha, wanted=list(folders)
         )
         record = {"git": git, "branch": branch, "ref": ref, "sha": sha}
-        for folder in installed:
+        if installed:
+            batch = {folder: record for folder in installed}
             config_store.update_config(
-                lambda c, f=folder, r=record: c.setdefault(
-                    "addons", {}
-                ).__setitem__(f, r)
+                lambda c, b=batch: c.setdefault("addons", {}).update(b)
             )
+        for folder in installed:
             self.state.errors.pop(folder, None)
             st_rec = self.state.addons.get(folder)
             if st_rec is None:

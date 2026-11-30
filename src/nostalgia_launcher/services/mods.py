@@ -183,7 +183,6 @@ def _fetch_release_cached(mod: dict, force: bool = False) -> dict | None:
     within the TTL). Helper for the controller's update worker."""
     src = mod["source"]
     if src["kind"] == "github_release":
-        from .sources.codeberg_release import codeberg_latest  # noqa: F401
         from .sources.github_release import fetch_release_cached, github_latest
 
         return fetch_release_cached(
@@ -257,12 +256,10 @@ def install_mod(
     return written
 
 
-def uninstall_mod(mod: dict, client_dir: str):
-    cfg = load_config()
-    state = cfg.get("mods", {}).get(mod["id"], {})
-    files = state.get("installed_files", mod.get("installed_files", []))
+def remove_mod_files(files: list, client_dir: str) -> None:
+    """Safely remove previously recorded mod files, skipping locked entries."""
     if not isinstance(files, list):
-        files = []
+        return
     for rel in files:
         # Recorded paths are bookkeeping data — re-validate before they are
         # ever joined onto the client dir (same gate as install).
@@ -270,8 +267,18 @@ def uninstall_mod(mod: dict, client_dir: str):
             continue
         full = os.path.join(client_dir, rel)
         if os.path.exists(full):
-            os.remove(full)
-            log(f"  Removed {rel}")
+            try:
+                os.remove(full)
+                log(f"  Removed {rel}")
+            except OSError as e:
+                log(f"  Warning: could not remove {rel}: {e}")
+
+
+def uninstall_mod(mod: dict, client_dir: str):
+    cfg = load_config()
+    state = cfg.get("mods", {}).get(mod["id"], {})
+    files = state.get("installed_files", mod.get("installed_files", []))
+    remove_mod_files(files, client_dir)
 
 
 def _dlls_txt_path(client_dir: str) -> str:

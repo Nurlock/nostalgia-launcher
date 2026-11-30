@@ -687,3 +687,121 @@ def test_reload_catalog_refused_while_busy(controller, monkeypatch):
     monkeypatch.setattr(mc.mods, "mods_registry", lambda *a, **k: [MOD_A])
     controller._busy = True
     assert controller.reload_catalog() is False
+
+
+def test_apply_update_failure_preserves_existing_mod_files(
+    controller, cfg, tmp_path, monkeypatch, wait_for_event
+):
+    """If install_mod raises during update, old installed files remain intact
+    on disk and are not deleted preemptively."""
+    out = tmp_path / "game"
+    out.mkdir()
+    existing = out / "alpha.dll"
+    existing.write_bytes(b"OLD_DLL")
+    (out / "dlls.txt").write_text("alpha.dll\n")
+    cfg["out_dir"] = str(out)
+    cfg["mods"] = {
+        "AlphaMod": {
+            "enabled": True,
+            "installed_version": "1.0",
+            "installed_files": ["alpha.dll"],
+        }
+    }
+    monkeypatch.setattr(mc.mods, "load_config", lambda: cfg)
+    monkeypatch.setattr(
+        mc.mods,
+        "mods_registry",
+        lambda *a, **k: [
+            {
+                **MOD_A,
+                "installed_files": ["alpha.dll"],
+                "register_dll": ["alpha.dll"],
+            }
+        ],
+    )
+    monkeypatch.setattr(mc.mods, "_fetch_release_cached", lambda *a, **k: None)
+    monkeypatch.setattr(
+        mc.mods, "fetch_mod_latest_version_cached", lambda *a, **k: "2.0"
+    )
+    monkeypatch.setattr(
+        mc.mods,
+        "install_mod",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("network down")),
+    )
+    controller.state.records, controller.state.unknown = (
+        controller._load_records()
+    )
+    controller.state.latest_versions["AlphaMod"] = "2.0"
+
+    assert controller.apply() is True
+    wait_for_event(
+        controller._dispatcher, lambda e: isinstance(e, OperationFinished)
+    )
+    assert existing.read_bytes() == b"OLD_DLL"
+    assert cfg["mods"]["AlphaMod"]["error"] == "network down"
+
+
+def test_apply_update_saves_resolved_version_and_cleans_stale_files(
+    controller, cfg, tmp_path, monkeypatch, wait_for_event
+):
+    """Updating a mod records _resolved_version and removes only old files
+    not in the new install set; OSError in remove_mod_files does not abort."""
+    out = tmp_path / "game"
+    out.mkdir()
+    old_file = out / "old.dll"
+    old_file.write_bytes(b"OLD")
+    kept_file = out / "shared.dll"
+    kept_file.write_bytes(b"OLD_SHARED")
+    (out / "dlls.txt").write_text("shared.dll\n")
+    cfg["out_dir"] = str(out)
+    cfg["mods"] = {
+        "AlphaMod": {
+            "enabled": True,
+            "installed_version": "1.0",
+            "installed_files": ["old.dll", "shared.dll"],
+        }
+    }
+    monkeypatch.setattr(mc.mods, "load_config", lambda: cfg)
+    monkeypatch.setattr(
+        mc.mods,
+        "mods_registry",
+        lambda *a, **k: [{**MOD_A, "register_dll": ["shared.dll"]}],
+    )
+    monkeypatch.setattr(mc.mods, "_fetch_release_cached", lambda *a, **k: None)
+    monkeypatch.setattr(
+        mc.mods, "fetch_mod_latest_version_cached", lambda *a, **k: "2.0"
+    )
+    monkeypatch.setattr(mc.mods, "add_dll", lambda *a, **k: None)
+
+    def fake_install(mod, client_dir, release=None):
+        import os
+
+        mod["_resolved_version"] = "2.1-resolved"
+        with open(os.path.join(client_dir, "shared.dll"), "wb") as f:
+            f.write(b"NEW_SHARED")
+        return ["shared.dll"]
+
+    monkeypatch.setattr(mc.mods, "install_mod", fake_install)
+    controller.state.records, controller.state.unknown = (
+        controller._load_records()
+    )
+    controller.state.latest_versions["AlphaMod"] = "2.0"
+
+    assert controller.apply() is True
+    wait_for_event(
+        controller._dispatcher, lambda e: isinstance(e, OperationFinished)
+    )
+    assert not old_file.exists()
+    assert kept_file.read_bytes() == b"NEW_SHARED"
+    assert cfg["mods"]["AlphaMod"]["installed_version"] == "2.1-resolved"
+
+    # remove_mod_files tolerates OSError (e.g. locked DLL on Windows).
+    locked = out / "locked.dll"
+    locked.write_bytes(b"LOCKED")
+    monkeypatch.setattr(
+        mc.mods.os,
+        "remove",
+        lambda p: (_ for _ in ()).throw(PermissionError("locked")),
+    )
+    mc.mods.remove_mod_files(["locked.dll"], str(out))
+    assert locked.exists()

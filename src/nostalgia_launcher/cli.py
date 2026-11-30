@@ -203,20 +203,23 @@ def _first_launch_from_file(path: str, show_log: bool = False) -> int:
     _prof, err = _create_named_profile(
         cfg.server_name, _config_host(cfg.server_url)
     )
-    if err:
+    if err or _prof is None:
         sys.stderr.write(f"{err}\n")
         return 1
     _cfg, err = launcher.configure(path)
     if err:
+        profiles.delete(_prof.name)
         sys.stderr.write(f"{err}\n")
         return 1
     dest, err = launcher.persist(path)
     if err:
+        profiles.delete(_prof.name)
         sys.stderr.write(f"{err}\n")
         return 1
     if os.path.normpath(dest) != os.path.normpath(path):
         _cfg, err = launcher.configure(dest)
         if err:
+            profiles.delete(_prof.name)
             sys.stderr.write(f"{err}\n")
             return 1
     return _run_backend(show_log)
@@ -250,16 +253,18 @@ def _first_launch(show_log: bool = False) -> int:
         _prof, err = _create_named_profile(
             _cfg.server_name, _config_host(_cfg.server_url)
         )
-        if err:
+        if err or _prof is None:
             sys.stderr.write(f"{err}\n")
             return 1
         dest, err = launcher.persist(chosen["path"])
         if err:
+            profiles.delete(_prof.name)
             sys.stderr.write(f"{err}\n")
             return 1
         if os.path.normpath(dest) != os.path.normpath(chosen["path"]):
             _cfg, err = launcher.configure(dest)
             if err:
+                profiles.delete(_prof.name)
                 sys.stderr.write(f"{err}\n")
                 return 1
     else:  # url: the wizard already fetched and validated the config
@@ -288,15 +293,17 @@ def _first_launch(show_log: bool = False) -> int:
         _prof, err = _create_named_profile(
             _cfg.server_name, _config_host(_cfg.server_url)
         )
-        if err:
+        if err or _prof is None:
             sys.stderr.write(f"{err}\n")
             return 1
         dest, err = launcher.persist_text(raw)
         if err:
+            profiles.delete(_prof.name)
             sys.stderr.write(f"{err}\n")
             return 1
         _cfg, err = launcher.configure(dest)
         if err:
+            profiles.delete(_prof.name)
             sys.stderr.write(f"{err}\n")
             return 1
     # The wizard's required install folder becomes the NEW profile's
@@ -423,13 +430,19 @@ def _run_backend(show_log: bool = False) -> int:
                 "A graphical display (X11/Wayland) is required.\n"
             )
             return 1
-        if relay is not None and relay is not _GUARD_BUSY:
-            relay.message.connect(  # type: ignore[attr-defined]  # noqa: B009
-                _make_raise_handler(app)
-            )
-        app.show()
-        rc = app.run()
-        return rc
+        try:
+            if relay is not None and relay is not _GUARD_BUSY:
+                relay.message.connect(  # type: ignore[attr-defined]  # noqa: B009
+                    _make_raise_handler(app)
+                )
+            app.show()
+            rc = app.run()
+            return rc
+        finally:
+            try:
+                app.close()
+            except Exception:
+                pass
     finally:
         _guard_shutdown()
 

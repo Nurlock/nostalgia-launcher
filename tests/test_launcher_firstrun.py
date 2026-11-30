@@ -170,3 +170,24 @@ def test_first_launch_records_wizard_install_dir(
     # The tmp-configured store stayed out of it.
     assert "out_dir" not in config_store.load_config()
     assert not game.exists()  # recorded, never created
+
+
+def test_first_launch_from_file_cleans_profile_on_persist_failure(
+    hermetic_cli, tmp_path, monkeypatch
+):
+    from nostalgia_launcher.core import profiles
+
+    cfg_file = tmp_path / "srv.json"
+    cfg_file.write_text(
+        json.dumps(
+            {"server": {"name": "Broken", "url": "https://broken.test"}}
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(launcher, "persist", lambda p: ("", "disk full"))
+    try:
+        rc = cli._first_launch_from_file(str(cfg_file))
+    finally:
+        launcher.reset()
+    assert rc == 1
+    assert profiles.list_profiles() == []

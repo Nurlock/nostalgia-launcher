@@ -236,7 +236,6 @@ dependencies = [
     { name = "filelock" },
     { name = "httpx" },
     { name = "libtorrent", marker = "python_full_version < '3.14'" },
-    { name = "platformdirs" },
     { name = "pyside6" },
 ]
 
@@ -256,7 +255,6 @@ requires-dist = [
     { name = "filelock", specifier = ">=3.15" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "libtorrent", marker = "python_full_version < '3.14'" },
-    { name = "platformdirs", specifier = ">=4.2" },
     { name = "pyside6", specifier = ">=6.6" },
 ]
 

@@ -1,4 +1,4 @@
-"""Platform detection and helpers — thin wrapper over platformdirs."""
+"""Platform detection and standard user-directory helpers."""
 
 import os
 import subprocess

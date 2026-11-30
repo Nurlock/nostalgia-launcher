@@ -47,6 +47,7 @@ def download_file(
     total_ref=None,
     counted=None,
     urlopen=None,
+    client=None,
 ):
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     tmp = dest + ".tmp"
@@ -61,7 +62,7 @@ def download_file(
     def _log(msg, tag=""):
         if log:
             log(msg, tag)
-        elif dispatcher:
+        elif dispatcher is not None:
             from ...state.events import LogMessage
 
             dispatcher.post(LogMessage(msg, tag))
@@ -69,7 +70,7 @@ def download_file(
     def _progress(value, label="", **kw):
         if progress:
             progress(value, label, **kw)
-        elif dispatcher:
+        elif dispatcher is not None:
             from ...state.events import ProgressChanged
 
             def _s(k):
@@ -115,7 +116,7 @@ def download_file(
             if size and got >= size:
                 os.remove(tmp)
                 got = 0
-            headers = {"User-Agent": UA}
+            headers = {"User-Agent": UA, "Accept-Encoding": "identity"}
             mode = "wb"
             if got:
                 headers["Range"] = f"bytes={got}-"
@@ -125,8 +126,11 @@ def download_file(
                 _log(f"  Downloading ({total_str})…")
             downloaded, hasher = got, hashlib.sha1() if not got else None
             t0, bytes_at_t0, speed_str = time.monotonic(), got, ""
+            current_speed = 0.0
+            last_progress_t = t0
             sec = urlopen
-            client = None
+            client_to_use = client
+            own_client = False
             # urlopen is a test seam only (urllib-style request → context
             # manager); production always uses the hardened httpx client
             # (trust_env=False, HTTPS request hook, shared UA).
@@ -137,11 +141,13 @@ def download_file(
                 resp_obj, is_httpx = sec(req, timeout=DOWNLOAD_TIMEOUT), False
             else:
                 _check_url(url)
-                client = make_secure_client(
-                    timeout=DOWNLOAD_TIMEOUT, follow_redirects=True
-                )
+                if client_to_use is None:
+                    client_to_use = make_secure_client(
+                        timeout=DOWNLOAD_TIMEOUT, follow_redirects=True
+                    )
+                    own_client = True
                 resp_obj, is_httpx = (
-                    client.stream("GET", url, headers=headers),
+                    client_to_use.stream("GET", url, headers=headers),
                     True,
                 )
             resp = resp_obj.__enter__()
@@ -171,6 +177,36 @@ def download_file(
                             None,
                         )
                     raise OSError(f"HTTP {status} error")
+
+                resp_headers = getattr(resp, "headers", None)
+                if resp_headers is None and hasattr(resp, "info"):
+                    info_fn = getattr(resp, "info", None)
+                    resp_headers = info_fn() if callable(info_fn) else None
+                header_get = (
+                    getattr(resp_headers, "get", None)
+                    if resp_headers is not None
+                    else None
+                )
+
+                if not size and header_get:
+                    content_range = header_get("content-range")
+                    if content_range and "/" in content_range:
+                        total_part = content_range.rsplit("/", 1)[-1].strip()
+                        if total_part.isdigit():
+                            size = checked_node_size(int(total_part))
+                    if not size:
+                        content_length = header_get("content-length")
+                        if content_length and content_length.isdigit():
+                            cl_val = int(content_length)
+                            size = checked_node_size(
+                                cl_val + (got if status == 206 else 0)
+                            )
+                    if size:
+                        total_str = fmt_size(size)
+                        if total_ref is not None and not total_val:
+                            total_ref["total"] = size
+                            total_val = size
+
                 if got and status != 206:
                     downloaded, mode, hasher, bytes_at_t0 = (
                         0,
@@ -178,11 +214,15 @@ def download_file(
                         hashlib.sha1(),
                         0,
                     )
-                chunks = (
-                    resp.iter_bytes(256 * 1024)
-                    if is_httpx
-                    else iter(lambda r=resp: r.read(256 * 1024), b"")  # type: ignore
+                encoding = (
+                    header_get("content-encoding") if header_get else None
                 )
+                if is_httpx and not encoding and hasattr(resp, "iter_raw"):
+                    chunks = resp.iter_raw(128 * 1024)
+                elif is_httpx and hasattr(resp, "iter_bytes"):
+                    chunks = resp.iter_bytes(128 * 1024)
+                else:
+                    chunks = iter(lambda r=resp: r.read(128 * 1024), b"")  # type: ignore
                 with open(tmp, mode) as f:
                     for chunk in chunks:
                         if is_cancelled and is_cancelled():
@@ -198,42 +238,46 @@ def download_file(
                                 f"download exceeds the {fmt_size(_MAX_NODE_SIZE)}"
                                 f" cap: {name}"
                             )
-                        now, dt = time.monotonic(), time.monotonic() - t0
+                        now = time.monotonic()
+                        dt = now - t0
                         if dt >= 0.5:
-                            speed_str = "   •   " + fmt_speed(
-                                (downloaded - bytes_at_t0) / dt
-                            )
+                            current_speed = (downloaded - bytes_at_t0) / dt
+                            speed_str = "   •   " + fmt_speed(current_speed)
                             t0, bytes_at_t0 = now, downloaded
-                        if size:
+
+                        if now - last_progress_t >= 0.25:
+                            last_progress_t = now
                             agg = (
                                 downloaded_val + downloaded
                                 if total_val
                                 else downloaded
                             )
+                            prog_val = (
+                                agg / total_val
+                                if total_val
+                                else (downloaded / size if size else 0.0)
+                            )
+                            display_total = (
+                                f" / {total_str}" if total_str != "?" else ""
+                            )
                             _progress(
-                                (
-                                    agg / total_val
-                                    if total_val
-                                    else downloaded / size
-                                ),
-                                f"{name}   •   {fmt_size(downloaded)} / {total_str}{speed_str}",
+                                prog_val,
+                                f"{name}   •   {fmt_size(downloaded)}{display_total}{speed_str}",
                                 phase="Downloading",
                                 transport="HTTP",
                                 current_file=name,
                                 downloaded=agg if total_val else downloaded,
                                 total=total_val if total_val else size,
-                                speed=(downloaded - bytes_at_t0) / dt
-                                if dt > 0
-                                else 0.0,
+                                speed=current_speed,
                             )
             finally:
                 try:
                     close_ctx.__exit__(None, None, None)
                 except Exception:
                     pass
-                if is_httpx and client is not None:
+                if own_client and client_to_use is not None:
                     try:
-                        client.close()
+                        client_to_use.close()
                     except Exception:
                         pass
             if size and downloaded != size:
@@ -243,8 +287,10 @@ def download_file(
             shutil.move(tmp, dest)
             if total_ref is not None and total_val:
                 prev = counted.get(dest, 0)
-                counted[dest] = size
-                total_ref["downloaded"] = downloaded_val + size - prev
+                counted[dest] = size or downloaded
+                total_ref["downloaded"] = (
+                    downloaded_val + (size or downloaded) - prev
+                )
                 downloaded_val = total_ref["downloaded"]
                 _progress(
                     min(1.0, downloaded_val / total_val),
@@ -253,6 +299,19 @@ def download_file(
                     transport="HTTP",
                     downloaded=downloaded_val,
                     total=total_val,
+                    speed=current_speed,
+                )
+            else:
+                display_total = f" / {total_str}" if total_str != "?" else ""
+                _progress(
+                    1.0 if size else 0.0,
+                    f"{name}   •   {fmt_size(downloaded)}{display_total}{speed_str}",
+                    phase="Downloading",
+                    transport="HTTP",
+                    current_file=name,
+                    downloaded=downloaded,
+                    total=size or downloaded,
+                    speed=current_speed,
                 )
             if hasher is None:
                 # Resumed path: hash the finished file once for the cache

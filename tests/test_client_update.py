@@ -34,11 +34,19 @@ from nostalgia_launcher.state.events import (
 class _FakeHttpxStream:
     """Minimal httpx stream-response double for update.http.download_file."""
 
-    def __init__(self, payload: bytes):
+    def __init__(
+        self,
+        payload: bytes,
+        headers: dict | None = None,
+        chunks: list[bytes] | None = None,
+        status_code: int = 200,
+    ):
         self._payload = payload
+        self._chunks = chunks
         self.history = []
         self.url = "https://launcher.test/client/latest/data.bin"
-        self.status_code = 200
+        self.status_code = status_code
+        self.headers = headers or {}
 
     def __enter__(self):
         return self
@@ -47,17 +55,32 @@ class _FakeHttpxStream:
         return False
 
     def iter_bytes(self, n=65536):
-        yield self._payload
+        if self._chunks is not None:
+            yield from self._chunks
+        else:
+            yield self._payload
+
+    def iter_raw(self, n=65536):
+        return self.iter_bytes(n)
 
 
 class _FakeHttpxClient:
     """Minimal httpx.Client double: stream() yields the payload once."""
 
-    def __init__(self, payload: bytes):
+    def __init__(
+        self,
+        payload: bytes,
+        headers: dict | None = None,
+        chunks: list[bytes] | None = None,
+    ):
         self._payload = payload
+        self._headers = headers
+        self._chunks = chunks
 
     def stream(self, *a, **k):
-        return _FakeHttpxStream(self._payload)
+        return _FakeHttpxStream(
+            self._payload, headers=self._headers, chunks=self._chunks
+        )
 
     def close(self):
         pass
@@ -231,6 +254,94 @@ def test_download_file_uses_hardened_client(tmp_path, monkeypatch):
         )
     finally:
         client.close()
+
+
+def test_download_file_sends_identity_encoding(tmp_path, monkeypatch):
+    """Explicitly requests identity encoding so servers never gzip binary."""
+    import nostalgia_launcher.services.update.http as http_mod
+
+    captured_headers = {}
+
+    class _CaptureClient:
+        def stream(self, method, url, headers=None, **kw):
+            if headers:
+                captured_headers.update(headers)
+            return _FakeHttpxStream(b"data")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        http_mod, "make_secure_client", lambda **kw: _CaptureClient()
+    )
+    dest = str(tmp_path / "test.bin")
+    http_mod.download_file("https://launcher.test/test.bin", dest, 4)
+    assert captured_headers.get("Accept-Encoding") == "identity"
+
+
+def test_download_file_infers_size_from_content_length(tmp_path, monkeypatch):
+    """When size is 0, size and total are inferred from Content-Length."""
+    import nostalgia_launcher.services.update.http as http_mod
+
+    payload = b"0123456789"
+    headers = {"content-length": str(len(payload))}
+    fake_client = _FakeHttpxClient(payload, headers=headers)
+    monkeypatch.setattr(
+        http_mod, "make_secure_client", lambda **kw: fake_client
+    )
+
+    dispatcher = EventDispatcher()
+    dest = str(tmp_path / "fallback.zip")
+    http_mod.download_file(
+        "https://launcher.test/fallback.zip",
+        dest,
+        0,
+        "fallback.zip",
+        dispatcher=dispatcher,
+    )
+    events = [e for e in dispatcher.drain() if isinstance(e, ProgressChanged)]
+    assert events, "progress events must be emitted even when input size is 0"
+    assert any(e.total == len(payload) for e in events)
+
+
+def test_download_file_speed_does_not_blink(tmp_path, monkeypatch):
+    """Speed calculation must not reset to 0.0 when recalculating."""
+    import nostalgia_launcher.services.update.http as http_mod
+
+    chunks = [b"a" * 10000, b"b" * 10000, b"c" * 10000]
+    payload = b"".join(chunks)
+    headers = {"content-length": str(len(payload))}
+    fake_client = _FakeHttpxClient(payload, headers=headers, chunks=chunks)
+    monkeypatch.setattr(
+        http_mod, "make_secure_client", lambda **kw: fake_client
+    )
+
+    # Mock time.monotonic to advance by 0.6s on each chunk
+    current_time = [100.0]
+
+    def _mock_monotonic():
+        t = current_time[0]
+        current_time[0] += 0.6
+        return t
+
+    monkeypatch.setattr(http_mod.time, "monotonic", _mock_monotonic)
+
+    dispatcher = EventDispatcher()
+    dest = str(tmp_path / "speed_test.bin")
+    http_mod.download_file(
+        "https://launcher.test/speed_test.bin",
+        dest,
+        len(payload),
+        "speed_test.bin",
+        dispatcher=dispatcher,
+    )
+    events = [e for e in dispatcher.drain() if isinstance(e, ProgressChanged)]
+    assert events
+    speeds = [e.speed for e in events if e.downloaded > 0]
+    assert speeds, "should have reported speed"
+    # No speed emitted during progress should have blinked to 0.0
+    for s in speeds:
+        assert s > 0.0, f"Speed should be positive, got {s}"
 
 
 def test_download_backoff_is_cancellable(tmp_path):

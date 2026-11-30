@@ -65,3 +65,61 @@ def test_verify_fallback_to_torrent_when_manifest_fails(tmp_path, monkeypatch):
     from nostalgia_launcher.state.events import TorrentUpToDate
 
     assert any(isinstance(e, TorrentUpToDate) for e in events)
+
+
+def test_http_fallback_download_does_not_reextract_payload(
+    tmp_path, monkeypatch
+):
+    """_http_fallback_download extracts dest once and never calls
+    _extract_payload() again afterwards (which would error on 0 archives or
+    re-extract a .zip belonging to the game)."""
+    import io
+    import zipfile
+
+    from nostalgia_launcher.core import launcher
+    from nostalgia_launcher.state.events import UpdateCompleted
+
+    client = tmp_path / "client"
+    client.mkdir()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("WoW.exe", b"MZ")
+        zf.writestr("bonus.zip", b"not-a-client-installer")
+
+    launcher.reset()
+    launcher.configure_from_dict(
+        {
+            "server": {
+                "url": "https://srv.example",
+                "download": {
+                    "http": {"fallback": "https://cdn.example/client.zip"},
+                    "content": {"type": "zip"},
+                },
+            }
+        }
+    )
+    try:
+        dispatcher = EventDispatcher()
+        worker = UpdateWorker(str(client), dispatcher)
+        monkeypatch.setattr(client_update, "load_cache", lambda: {})
+        monkeypatch.setattr(client_update, "save_cache", lambda c: None)
+
+        def fake_download(self, url, dest, size, name):
+            with open(dest, "wb") as f:
+                f.write(buf.getvalue())
+
+        monkeypatch.setattr(UpdateWorker, "download", fake_download)
+        monkeypatch.setattr(
+            UpdateWorker,
+            "_extract_payload",
+            lambda self: (_ for _ in ()).throw(
+                AssertionError("_extract_payload must not run after fallback")
+            ),
+        )
+        assert worker._http_fallback_download("https://cdn.example/client.zip")
+        assert (client / "WoW.exe").read_bytes() == b"MZ"
+        assert (client / "bonus.zip").read_bytes() == b"not-a-client-installer"
+        events = dispatcher.drain()
+        assert any(isinstance(e, UpdateCompleted) for e in events)
+    finally:
+        launcher.reset()

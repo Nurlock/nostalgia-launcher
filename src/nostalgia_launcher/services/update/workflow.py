@@ -1296,7 +1296,6 @@ class UpdateWorker(WorkerBase):
             self.log(f"Could not seed config: {e}", "err")
         self.progress(1.0, "")
         save_cache(self._cache)
-        self._extract_payload()
         self.log("\n✓  Client installed via HTTP fallback.", "ok")
         self._report_client_version()
         self._dispatcher.post(

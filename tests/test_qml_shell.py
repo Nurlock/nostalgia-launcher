@@ -424,3 +424,65 @@ def test_startup_verify_skips_first_run_and_running(qapp, monkeypatch):
     hub.updater.state.running = False
     shell._startup_verify()
     assert len(calls) == 1
+
+
+def test_primary_action_dispatches_download_for_empty_fallback_server(
+    qapp, tmp_path, monkeypatch
+):
+    """Empty folder + fallback-only config: _primary_action invokes
+    start_client_download() instead of launch_game() or looping verify."""
+    from nostalgia_launcher.core import launcher
+    from nostalgia_launcher.ui.bridge import ControllerHub
+    from nostalgia_launcher.ui.qml.app import QmlNostalgiaLauncherApp
+    from nostalgia_launcher.ui.qml.viewmodels import (
+        LauncherState,
+        UpdateViewState,
+    )
+
+    game = tmp_path / "client"
+    game.mkdir()
+    launcher.reset()
+    launcher.configure_from_dict(
+        {
+            "server": {
+                "url": "https://srv.example",
+                "download": {
+                    "http": {"fallback": "https://cdn.example/client.zip"},
+                    "content": {"type": "zip"},
+                },
+            }
+        }
+    )
+    try:
+        hub = ControllerHub(get_out_dir=lambda: str(game))
+        hub.settings.state.path = str(game)
+        hub.updater.state.torrent_reachable = False
+        hub.updater.state.torrent_error = "No BitTorrent source configured."
+        shell = QmlNostalgiaLauncherApp.__new__(QmlNostalgiaLauncherApp)
+        shell._hub = hub
+        shell._state = LauncherState()
+        shell._update = UpdateViewState()
+
+        calls: list[str] = []
+        monkeypatch.setattr(
+            hub.updater,
+            "start_client_download",
+            lambda: calls.append("download") or True,
+        )
+        monkeypatch.setattr(
+            hub.updater,
+            "start_update",
+            lambda: calls.append("update") or True,
+        )
+        monkeypatch.setattr(
+            hub.updater,
+            "launch_game",
+            lambda: calls.append("play") or (True, False),
+        )
+
+        shell._primary_action()
+        assert calls == ["download"]
+    finally:
+        launcher.reset()
+
+

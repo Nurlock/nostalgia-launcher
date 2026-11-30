@@ -519,15 +519,15 @@ def test_events_delivered_to_subscribers(
 def test_readiness_recovery_update_when_manifest_down(
     controller, worker_cls, controller_cfg, wait_for_event, monkeypatch
 ):
-    """No manifest + client not ready + torrent recovery possible → enabled
-    UPDATE offering a full BitTorrent re-download."""
+    """Empty folder + client not ready + torrent recovery possible →
+    enabled DOWNLOAD offering a full BitTorrent acquisition."""
     monkeypatch.setattr(uc, "torrent_recovery_available", lambda: True)
     monkeypatch.setattr(uc, "can_launch_client", lambda: False)
     controller.state.torrent_reachable = True
     controller.state.torrent_error = "session failed"
     r = controller.compute_readiness()
-    assert r.mode == "update"
-    assert r.label == "UPDATE"
+    assert r.mode == "download"
+    assert r.label == "DOWNLOAD"
 
 
 def test_readiness_no_recovery_without_torrent(
@@ -680,14 +680,23 @@ def test_torrent_verify_failed_sets_flag(
 def test_readiness_unreachable_torrent_falls_back_to_play(
     controller, worker_cls, controller_cfg, wait_for_event
 ):
-    """No manifest + unreachable torrent + launchable → PLAY only, never a
-    dead recovery UPDATE."""
-    controller.state.torrent_stale = None  # manifest removed
+    """Unreachable torrent on an existing install → PLAY only, never a
+    dead recovery UPDATE; on an empty folder with fallback → DOWNLOAD."""
+    r_empty = controller.compute_readiness
+    controller.state.torrent_stale = None
     controller.state.torrent_reachable = False
-    r = controller.compute_readiness()
-    assert r.mode == "play"
-    assert r.label == "PLAY"
-    assert r.status == "Torrent unavailable"
+    r = r_empty()
+    assert r.mode == "download"
+    assert r.label == "DOWNLOAD"
+    assert r.status == "Download via HTTP fallback"
+
+    # Once a playable client exists on disk, unreachable torrent plays it.
+    with open(os.path.join(controller_cfg["out_dir"], "WoW.exe"), "wb") as f:
+        f.write(b"MZ")
+    r_play = controller.compute_readiness()
+    assert r_play.mode == "play"
+    assert r_play.label == "PLAY"
+    assert r_play.status == "Torrent unavailable — playing unverified client"
 
 
 def test_unreachable_torrent_stays_unverified_and_offers_play(
@@ -720,14 +729,28 @@ def test_unreachable_torrent_stays_unverified_and_offers_play(
 def test_readiness_unreachable_torrent_disabled_when_not_launchable(
     controller, worker_cls, controller_cfg, wait_for_event, monkeypatch
 ):
-    """No manifest + unreachable torrent + not launchable → grayed UPDATE."""
+    """Existing install + unreachable torrent + not launchable → grayed
+    UPDATE; empty folder without fallback → disabled DOWNLOAD (never PLAY)."""
+    from nostalgia_launcher.core import launcher
+
     monkeypatch.setattr(uc, "can_launch_client", lambda: False)
     controller.state.torrent_stale = None  # manifest removed
     controller.state.torrent_reachable = False
+    with open(os.path.join(controller_cfg["out_dir"], "WoW.exe"), "wb") as f:
+        f.write(b"MZ")
     r = controller.compute_readiness()
     assert r.mode == "disabled"
     assert r.label == "UPDATE"
     assert r.status == "Torrent unavailable"
+
+    os.remove(os.path.join(controller_cfg["out_dir"], "WoW.exe"))
+    monkeypatch.setattr(
+        launcher.config(), "download_fallback_url", None, raising=False
+    )
+    monkeypatch.setattr(uc, "can_launch_client", lambda: True)
+    r_no_fb = controller.compute_readiness()
+    assert r_no_fb.mode == "disabled"
+    assert r_no_fb.status == "Torrent unavailable"
 
 
 def test_readiness_play_when_ready_and_launchable(
@@ -1947,14 +1970,20 @@ def test_torrent_disk_error_sets_error(
 
 
 def test_readiness_torrent_unreachable_with_error(
-    controller, worker_cls, controller_cfg, wait_for_event
+    controller, worker_cls, controller_cfg, wait_for_event, monkeypatch
 ):
-    """Unreachable torrent with error → status includes error detail."""
+    """Unreachable torrent with error without fallback or exe → disabled
+    with error detail (never PLAY on an empty folder)."""
+    from nostalgia_launcher.core import launcher
+
+    monkeypatch.setattr(
+        launcher.config(), "download_fallback_url", None, raising=False
+    )
     controller.state.torrent_stale = None  # manifest removed
     controller.state.torrent_reachable = False
     controller.state.torrent_error = "not a valid torrent"
     r = controller.compute_readiness()
-    assert r.mode == "play"
+    assert r.mode == "disabled"
     assert r.status == "Torrent unavailable: not a valid torrent"
 
 
@@ -1975,13 +2004,13 @@ def test_readiness_torrent_error_with_stale(
 def test_readiness_torrent_error_no_stale(
     controller, worker_cls, controller_cfg, wait_for_event
 ):
-    """Error only, no stale → download with error detail."""
-    controller.state.torrent_stale = None  # manifest removed
-    controller.state.torrent_reachable = True
+    """Error only, no stale, empty folder → DOWNLOAD (never looping UPDATE)."""
     controller.state.torrent_stale = None
+    controller.state.torrent_reachable = True
     controller.state.torrent_error = "session failed"
     r = controller.compute_readiness()
-    assert r.mode == "update"
+    assert r.mode == "download"
+    assert r.label == "DOWNLOAD"
     assert r.status == "Download via BitTorrent (session failed)"
 
 
@@ -2399,3 +2428,89 @@ def test_start_update_with_missing_exe_reverifies(
     controller.state.verify_out_dir = controller_cfg["out_dir"]
     assert controller.start_update() is False
     assert controller._op == "verify"
+
+
+def test_http_fallback_only_verify_leads_to_download_never_play_or_loop(
+    dispatcher, controller_cfg, tmp_path, monkeypatch
+):
+    """Real VerifyWorker -> UpdateController: empty folder + HTTP-fallback-only
+    config settles to DOWNLOAD (never PLAY and never UPDATE loop)."""
+    from nostalgia_launcher.core import launcher
+    from nostalgia_launcher.services.update import workflow as wf
+
+    game = tmp_path / "empty_client"
+    game.mkdir()
+    launcher.reset()
+    launcher.configure_from_dict(
+        {
+            "server": {
+                "url": "https://srv.example",
+                "download": {
+                    "http": {"fallback": "https://cdn.example/client.zip"},
+                    "content": {"type": "zip"},
+                },
+            }
+        }
+    )
+    try:
+        ctrl = UpdateController(dispatcher, get_out_dir=lambda: str(game))
+        ctrl.start_verify()
+        for _ in range(200):
+            dispatcher.dispatch_all()
+            if not ctrl.state.running:
+                break
+            time.sleep(0.01)
+        assert ctrl.state.running is False
+        assert ctrl.state.client_ready is False
+        r = ctrl.compute_readiness()
+        assert r.mode == "download"
+        assert r.label == "DOWNLOAD"
+        assert r.status == "Download via HTTP fallback"
+
+        started: list[tuple] = []
+        monkeypatch.setattr(
+            wf.UpdateWorker,
+            "run_initial",
+            lambda self: started.append(("initial", self.out_dir)),
+        )
+        assert ctrl.start_client_download() is True
+        for _ in range(100):
+            if started:
+                break
+            time.sleep(0.01)
+        assert started == [("initial", str(game))]
+    finally:
+        launcher.reset()
+
+
+def test_magnet_only_empty_folder_readiness_offers_download(
+    controller, controller_cfg, monkeypatch
+):
+    """Magnet-only first-time-only on empty folder skips verify and offers
+    DOWNLOAD -> start_client_download."""
+    from nostalgia_launcher.core import launcher
+    from nostalgia_launcher.services.update import workflow as wf
+
+    launcher.reset()
+    launcher.configure_from_dict(
+        {
+            "server": {
+                "url": "https://srv.example",
+                "download": {
+                    "torrent": {
+                        "magnet": "magnet:?xt=urn:btih:0123456789abcdef"
+                    },
+                },
+            }
+        }
+    )
+    try:
+        monkeypatch.setattr(wf, "torrent_recovery_available", lambda: True)
+        monkeypatch.setattr(uc, "torrent_recovery_available", lambda: True)
+        r = controller.compute_readiness()
+        assert r.mode == "download"
+        assert r.label == "DOWNLOAD"
+    finally:
+        launcher.reset()
+
+

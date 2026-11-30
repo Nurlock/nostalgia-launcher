@@ -1126,6 +1126,9 @@ class UpdateController:
                     "UPDATE",
                     f"{n} file(s) to update via BitTorrent{error_suffix}",
                 )
+        playable = self._playable_client_present()
+        if not self.state.client_ready and not playable:
+            return self._readiness_no_client()
         if self.state.torrent_reachable is False:
             error_detail = (
                 f": {self.state.torrent_error}"
@@ -1138,48 +1141,26 @@ class UpdateController:
                     "UPDATE",
                     f"Torrent unavailable{error_detail}",
                 )
-            if self._playable_client_present():
-                return Readiness(
-                    "play",
-                    "PLAY",
-                    "Torrent unavailable — playing unverified client",
-                )
             return Readiness(
-                "play", "PLAY", f"Torrent unavailable{error_detail}"
+                "play",
+                "PLAY",
+                "Torrent unavailable — playing unverified client",
             )
         if self.state.torrent_error and self.state.torrent_stale is None:
             # Torrent reachable but had an error (stalled, session, disk,
-            # verify failed). Offer recovery so the user can retry — but
-            # never at the cost of stranding an installed client: with a
-            # game executable on disk, PLAY wins (Force recheck remains
-            # the repair path).
-            if self._playable_client_present():
-                return Readiness(
-                    "play",
-                    "PLAY",
-                    "Verification failed — playing installed client",
-                )
+            # verify failed). With a game executable on disk, PLAY wins
+            # (Force recheck remains the repair path).
             return Readiness(
-                "update",
-                "UPDATE",
-                f"Download via BitTorrent ({self.state.torrent_error})",
+                "play",
+                "PLAY",
+                "Verification failed — playing installed client",
             )
-        if not self.state.client_ready and torrent_recovery_available():
-            if self._playable_client_present():
-                return Readiness(
-                    "play",
-                    "PLAY",
-                    "Torrent unavailable — playing unverified client",
-                )
-            return Readiness("update", "UPDATE", "Download via BitTorrent")
         if not self.state.client_ready:
-            if self._playable_client_present():
-                return Readiness(
-                    "play",
-                    "PLAY",
-                    "Torrent unavailable — playing unverified client",
-                )
-            return self._readiness_no_client()
+            return Readiness(
+                "play",
+                "PLAY",
+                "Torrent unavailable — playing unverified client",
+            )
         if self._mods_have_errors():
             return Readiness("busy", "PLAY", "Mod errors — check MODS tab")
         if not can_launch_client():
@@ -1206,6 +1187,13 @@ class UpdateController:
                     "DOWNLOAD",
                     "Download client via BitTorrent",
                 )
+            _cfg_d = launcher.config()
+            if _cfg_d and _cfg_d.download_fallback_url:
+                return Readiness(
+                    "download",
+                    "DOWNLOAD",
+                    "Download client via HTTP fallback",
+                )
             if not can_launch_client():
                 return Readiness(
                     "disabled",
@@ -1224,30 +1212,51 @@ class UpdateController:
         return Readiness("play", "PLAY", "")
 
     def _readiness_no_client(self) -> Readiness:
-        """Readiness when no verified client exists and torrent is out.
+        """Readiness when no playable client exists on disk.
 
-        HTTP fallback first, then the launch blocker, then an
-        unverified-but-playable client, else plain unavailable."""
-        from ..core import launcher as _launcher_f
-
-        _cfg_f = _launcher_f.config()
+        Never returns PLAY (nothing installed to launch) and never
+        returns UPDATE without a stale set (``start_update`` would loop
+        back to verification). First-time installs go through
+        ``download`` -> ``start_client_download()``.
+        """
+        _cfg_f = launcher.config()
         _fallback = _cfg_f.download_fallback_url if _cfg_f else None
-        if _fallback and not self._playable_client_present():
-            return Readiness("update", "UPDATE", "Download via HTTP fallback")
-        if not can_launch_client():
-            reason = (
-                "umu-run not found"
-                if is_linux()
-                else "launching unsupported on this platform"
-            )
+        error_detail = (
+            f": {self.state.torrent_error}" if self.state.torrent_error else ""
+        )
+        if self.state.torrent_reachable is False:
+            if _fallback:
+                return Readiness(
+                    "download", "DOWNLOAD", "Download via HTTP fallback"
+                )
             return Readiness(
-                "disabled", "UPDATE", f"Torrent unavailable — {reason}"
+                "disabled", "DOWNLOAD", f"Torrent unavailable{error_detail}"
             )
-        if self._playable_client_present():
+        if self.state.torrent_error and self.state.torrent_stale is None:
+            if torrent_recovery_available():
+                return Readiness(
+                    "download",
+                    "DOWNLOAD",
+                    f"Download via BitTorrent ({self.state.torrent_error})",
+                )
+            if _fallback:
+                return Readiness(
+                    "download", "DOWNLOAD", "Download via HTTP fallback"
+                )
             return Readiness(
-                "play", "PLAY", "Torrent unavailable — playing client"
+                "disabled",
+                "DOWNLOAD",
+                f"Download unavailable ({self.state.torrent_error})",
             )
-        return Readiness("play", "PLAY", "Torrent unavailable")
+        if torrent_recovery_available():
+            return Readiness("download", "DOWNLOAD", "Download via BitTorrent")
+        if _fallback:
+            return Readiness(
+                "download", "DOWNLOAD", "Download via HTTP fallback"
+            )
+        return Readiness(
+            "disabled", "DOWNLOAD", f"Torrent unavailable{error_detail}"
+        )
 
     # ── internals ───────────────────────────────────────────────────────────
 

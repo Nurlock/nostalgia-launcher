@@ -19,7 +19,7 @@ import os
 import time
 import urllib.request
 
-from ..core.config_store import update_config
+from ..core.config_store import load_cache, save_cache, update_config
 from ..core.constants import UA
 from ..core.filesystem import cached_sha1
 from ..core.log_sink import log
@@ -244,7 +244,12 @@ def resolved_version(asset: dict) -> str:
 
 
 def asset_update_available(
-    asset: dict, rec: dict | None, client_dir: str, *, allow_probe: bool = True
+    asset: dict,
+    rec: dict | None,
+    client_dir: str,
+    *,
+    allow_probe: bool = True,
+    hash_cache: dict | None = None,
 ) -> tuple[bool, str]:
     """Whether an installed asset is stale, judged ONLY by the update
     information the entry provides — strict precedence:
@@ -275,9 +280,14 @@ def asset_update_available(
     if sha1:
         if not os.path.exists(path):
             return False, ""
+        cache = hash_cache if hash_cache is not None else load_cache()
+        prev_entry = cache.get(path)
         # cached_sha1 is uppercase (manifest convention); pins are stored
         # lowercase — compare case-insensitively.
-        stale = cached_sha1(path, {}).lower() != sha1
+        actual = cached_sha1(path, cache)
+        if hash_cache is None and cache.get(path) != prev_entry:
+            save_cache(cache)
+        stale = actual.lower() != sha1
         return stale, "checksum changed" if stale else ""
 
     declared_size = asset.get("size")

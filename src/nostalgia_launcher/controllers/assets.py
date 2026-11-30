@@ -99,12 +99,18 @@ class AssetsController:
             out = (self._get_out_dir() or "").strip()
             count = 0
             verdicts: dict[str, bool] = {}
+            hash_cache = config_store.load_cache()
+            before = dict(hash_cache)
             for asset in registry:
                 # Probes are allowed here: this runs off the GUI thread.
-                stale, _reason = self._verdict(asset, out, allow_probe=True)
+                stale, _reason = self._verdict(
+                    asset, out, allow_probe=True, hash_cache=hash_cache
+                )
                 verdicts[asset["id"]] = stale
                 if stale:
                     count += 1
+            if hash_cache != before:
+                config_store.save_cache(hash_cache)
             self._verdict_cache = verdicts
             self.state.verdicts = verdicts
             self.state.updates_count = count
@@ -193,7 +199,12 @@ class AssetsController:
     # ── internals ───────────────────────────────────────────────────────────
 
     def _verdict(
-        self, asset: dict, client_dir: str, *, allow_probe: bool = True
+        self,
+        asset: dict,
+        client_dir: str,
+        *,
+        allow_probe: bool = True,
+        hash_cache: dict | None = None,
     ) -> tuple[bool, str]:
         """The staleness verdict for one asset against its stored record;
         (False, '') when uninstalled or undeterminable. ``allow_probe``
@@ -213,7 +224,11 @@ class AssetsController:
             )
         try:
             return assets.asset_update_available(
-                asset, rec, client_dir, allow_probe=allow_probe
+                asset,
+                rec,
+                client_dir,
+                allow_probe=allow_probe,
+                hash_cache=hash_cache,
             )
         except Exception:
             return False, ""
@@ -251,11 +266,15 @@ class AssetsController:
         except Exception:
             registry = []
         out = (self._get_out_dir() or "").strip()
+        hash_cache = config_store.load_cache()
+        before = dict(hash_cache)
         count = 0
         for asset in registry:
-            stale, _ = self._verdict(asset, out)
+            stale, _ = self._verdict(asset, out, hash_cache=hash_cache)
             if stale:
                 count += 1
+        if hash_cache != before:
+            config_store.save_cache(hash_cache)
         self.state.updates_count = count
 
     def _apply_worker(self, client_dir: str, only_asset_id: str | None = None):
@@ -267,6 +286,8 @@ class AssetsController:
             assets_cfg = config_store.load_config().get("assets", {})
             ordered = assets.assets_registry()
             pending = self.state.pending
+            hash_cache = config_store.load_cache()
+            cache_before = dict(hash_cache)
 
             for asset in ordered:
                 aid = asset["id"]
@@ -288,7 +309,7 @@ class AssetsController:
                 needs_install = enabled and not is_installed
                 needs_uninstall = not enabled and is_installed
                 stale, reason = (
-                    self._verdict(asset, client_dir)
+                    self._verdict(asset, client_dir, hash_cache=hash_cache)
                     if enabled and is_installed
                     else (False, "")
                 )
@@ -327,11 +348,15 @@ class AssetsController:
                         )
                         why = f" ({reason})" if needs_update and reason else ""
                         self._dispatcher.post(LogMessage(f"\n{label}{why}"))
-                        if is_installed:
-                            assets.remove_asset_files(
-                                installed_files, client_dir
-                            )
                         result = assets.install_asset(asset, client_dir)
+                        if is_installed:
+                            stale = [
+                                f
+                                for f in installed_files
+                                if f not in set(result["installed_files"])
+                            ]
+                            if stale:
+                                assets.remove_asset_files(stale, client_dir)
                         assets.remember_probe_state(aid, result["probe"])
                         assets_cfg[aid] = {
                             "enabled": True,
@@ -369,6 +394,8 @@ class AssetsController:
             config_store.update_config(
                 lambda c: c.__setitem__("assets", sorted_assets)
             )
+            if hash_cache != cache_before:
+                config_store.save_cache(hash_cache)
             if only_asset_id is None:
                 self.state.pending = {}
             self.state.records = self._load_records()

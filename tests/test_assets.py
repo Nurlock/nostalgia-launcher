@@ -563,3 +563,45 @@ def test_verdict_probe_skipped_when_not_allowed(monkeypatch, tmp_path):
     )
     assert stale is False
     assert calls == []
+
+
+def test_asset_sha1_verdict_uses_hash_cache(monkeypatch, tmp_path):
+    """Repeated SHA-1 staleness checks reuse cached hashes without re-reading."""
+    import hashlib
+
+    payload = b"MPQ_DATA"
+    digest = hashlib.sha1(payload).hexdigest().lower()
+    mpq = tmp_path / "Data" / "patch-3.MPQ"
+    mpq.parent.mkdir(parents=True)
+    mpq.write_bytes(payload)
+
+    asset = {
+        "id": "p3",
+        "url": "https://x/p3",
+        "dest": "Data/patch-3.MPQ",
+        "sha1": digest,
+    }
+    rec = {"installed_files": ["Data/patch-3.MPQ"]}
+    hash_cache: dict = {}
+
+    hash_calls = 0
+    orig_sha1_file = __import__(
+        "nostalgia_launcher.core.filesystem", fromlist=["sha1_file"]
+    ).sha1_file
+
+    def counting_sha1(p):
+        nonlocal hash_calls
+        hash_calls += 1
+        return orig_sha1_file(p)
+
+    monkeypatch.setattr(
+        "nostalgia_launcher.core.filesystem.sha1_file", counting_sha1
+    )
+
+    assert assets.asset_update_available(
+        asset, rec, str(tmp_path), hash_cache=hash_cache
+    ) == (False, "")
+    assert assets.asset_update_available(
+        asset, rec, str(tmp_path), hash_cache=hash_cache
+    ) == (False, "")
+    assert hash_calls == 1

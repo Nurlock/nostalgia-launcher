@@ -220,3 +220,55 @@ def test_operation_finished_kind_is_assets(env, monkeypatch):
     ops = [e for e in seen if isinstance(e, OperationFinished)]
     assert ops and ops[-1].kind == "assets"
     assert ops[-1].ok is False
+
+
+def test_asset_update_failure_preserves_existing_file(env, monkeypatch):
+    """If install_asset raises during an asset update, the already-installed
+    file stays intact on disk."""
+    _, client, monkeypatch = env
+    import os
+
+    import nostalgia_launcher.controllers.assets as ac
+
+    existing = client / "Data" / "patch-3.MPQ"
+    existing.parent.mkdir(parents=True, exist_ok=True)
+    existing.write_bytes(b"OLD_MPQ")
+    config_store.save_config(
+        {
+            "out_dir": str(client),
+            "assets": {
+                "patch3": {
+                    "enabled": True,
+                    "installed_version": "1",
+                    "installed_files": ["Data/patch-3.MPQ"],
+                }
+            },
+        }
+    )
+    monkeypatch.setattr(
+        ac.assets,
+        "assets_registry",
+        lambda *a, **k: [
+            {
+                "id": "patch3",
+                "name": "Patch 3",
+                "url": "https://srv/patch-3.MPQ",
+                "dest": "Data/patch-3.MPQ",
+                "version": "2",
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        ac.assets,
+        "install_asset",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("network down")),
+    )
+    ctl = _make(client)
+    assert ctl.apply() is True
+    for _ in range(200):
+        if not ctl.busy:
+            break
+        ctl._dispatcher.dispatch_all()
+        threading.Event().wait(0.02)
+    assert existing.read_bytes() == b"OLD_MPQ"
+    assert os.path.exists(existing)

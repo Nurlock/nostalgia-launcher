@@ -10,10 +10,13 @@ it only posts events and mutates its own UpdateState.
 
 from __future__ import annotations
 
+import atexit
 import os
 import threading
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from ..core import launcher
 from ..core.config_store import load_config, update_config
@@ -132,15 +135,23 @@ def _launch_warp_key(launch: dict) -> str:
     return key.strip() if isinstance(key, str) else ""
 
 
-def _store_warp_key(key: str):
-    """config_store mutator persisting an auto-registered WARP key."""
+def _store_warp_key(key: str, address: str | None = None):
+    """config_store mutator persisting auto-registered WARP credentials."""
 
     def _mutate(c):
         launch = dict(c.get("launch") or {})
         launch["warp_key"] = key
+        if address:
+            launch["warp_address_v4"] = address
         c["launch"] = launch
 
     return _mutate
+
+
+def _stop_warp_on_exit(ctrl_ref: weakref.ref[Any]) -> None:
+    ctrl = ctrl_ref()
+    if ctrl is not None:
+        ctrl._stop_warp()
 
 
 def _restrict_config_perms() -> None:
@@ -193,6 +204,7 @@ class UpdateController:
             get_out_dir = _default_get_out_dir
 
         self._get_out_dir: Callable[[], str] = get_out_dir
+        self._atexit_cb = None
         self._dispatcher.subscribe(self._on_event)
 
     # ── public API ──────────────────────────────────────────────────────────
@@ -408,7 +420,11 @@ class UpdateController:
         self.state.torrent_stale = None
 
     def close(self):
-        """Unsubscribe from dispatcher (call on shutdown)."""
+        """Unsubscribe from dispatcher and stop any running WARP sidecar."""
+        if self._atexit_cb is not None:
+            atexit.unregister(self._atexit_cb)
+            self._atexit_cb = None
+        self._stop_warp()
         try:
             self._dispatcher.unsubscribe(self._on_event)
         except Exception:
@@ -542,8 +558,18 @@ class UpdateController:
         enabled = enabled or warp.warp_enabled_from_env()
         if not enabled:
             return {}
-        key = warp.warp_key_from_env() or _launch_warp_key(launch)
-        address = "172.16.0.2/32"
+        env_key = warp.warp_key_from_env()
+        key = env_key or _launch_warp_key(launch)
+        saved_addr = (
+            ""
+            if env_key
+            else (
+                launch.get("warp_address_v4", "").strip()
+                if isinstance(launch.get("warp_address_v4"), str)
+                else ""
+            )
+        )
+        address = saved_addr or "172.16.0.2/32"
         if not key:
             self._announce("Registering anonymous WARP device…\n", "dim")
             try:
@@ -557,7 +583,7 @@ class UpdateController:
             key = reg["private_key"]
             address = reg.get("address_v4") or address
             try:
-                update_config(_store_warp_key(key))
+                update_config(_store_warp_key(key, address))
             except Exception:
                 self._announce(
                     "WARP key not saved — will re-register next launch.\n",
@@ -589,6 +615,10 @@ class UpdateController:
             )
             return {}
         self._warp_tunnel = handle
+        if self._atexit_cb is None:
+            ref = weakref.ref(self)
+            self._atexit_cb = lambda: _stop_warp_on_exit(ref)
+            atexit.register(self._atexit_cb)
         self._announce("WARP tunnel started.\n", "ok")
         return self._warp_tunnel["proxies"]
 

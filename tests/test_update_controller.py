@@ -2514,3 +2514,63 @@ def test_magnet_only_empty_folder_readiness_offers_download(
         launcher.reset()
 
 
+def test_warp_address_v4_persisted_and_reused_and_stopped_on_close(
+    controller, controller_cfg, monkeypatch, tmp_path
+):
+    """Auto-registered WARP address_v4 is saved and reused on later launches,
+    and controller.close() stops any running WARP sidecar."""
+    game = tmp_path / "game"
+    game.mkdir(exist_ok=True)
+    (game / "WoW.exe").write_bytes(b"MZ")
+    controller_cfg["out_dir"] = str(game)
+    controller_cfg["launch"] = {"warp_enabled": True}
+    monkeypatch.setattr(uc, "can_launch_client", lambda: True)
+    monkeypatch.setattr(uc, "is_linux", lambda: True)
+    monkeypatch.setattr(uc, "remove_wdb", lambda *a: None)
+    monkeypatch.delenv("NOSTALGIA_WARP", raising=False)
+    monkeypatch.delenv("NOSTALGIA_WARP_KEY", raising=False)
+    monkeypatch.setattr(
+        "nostalgia_launcher.services.umu.compute_wine_prefix",
+        lambda: "/prefix",
+    )
+    monkeypatch.setattr(
+        "nostalgia_launcher.services.umu.launch",
+        lambda out_dir, exe, **kw: (1234, 9999, _FakeProc()),
+    )
+    monkeypatch.setattr(
+        "nostalgia_launcher.services.warp.register_device",
+        lambda timeout=8.0: {
+            "private_key": "K1=",
+            "address_v4": "172.16.9.42/32",
+        },
+    )
+    seen_addrs: list[str] = []
+    stopped: list[dict] = []
+    monkeypatch.setattr(
+        "nostalgia_launcher.services.warp.start_tunnel",
+        lambda key, addr="172.16.0.2/32": (
+            seen_addrs.append(addr)
+            or {"proc": Mock(), "cfg_path": "", "proxies": {"ALL_PROXY": "x"}}
+        ),
+    )
+    monkeypatch.setattr(
+        "nostalgia_launcher.services.warp.stop_tunnel",
+        lambda h: stopped.append(h),
+    )
+
+    ok, _ = controller.launch_game()
+    assert ok is True
+    assert controller_cfg["launch"]["warp_address_v4"] == "172.16.9.42/32"
+    assert seen_addrs == ["172.16.9.42/32"]
+
+    controller.close()
+    assert len(stopped) == 1
+    assert controller._warp_tunnel is None
+
+    # Second launch uses stored warp_address_v4 without re-registering.
+    controller.state.game_running = False
+    ok2, _ = controller.launch_game()
+    assert ok2 is True
+    assert seen_addrs == ["172.16.9.42/32", "172.16.9.42/32"]
+    controller.close()
+    assert len(stopped) == 2

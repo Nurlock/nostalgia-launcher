@@ -11,9 +11,11 @@ extraction step is uniform regardless of transport.
 import errno
 import os
 import stat
+import tempfile
 import zipfile
 
 from ...core.log_sink import log
+from ...core.process_env import clean_system_env
 from ...core.safety import (
     copy_capped,
     safe_destination,
@@ -184,13 +186,95 @@ def _extract_zip(archive: str, dest: str) -> None:
         _extract_archive_entries("zip", zf, dest)
 
 
+def _extract_rar_via_7z(archive: str, dest: str) -> None:
+    """Extract a ``.rar`` using system ``7z`` in an isolated staging dir."""
+    import subprocess
+
+    from ..sources.deploy import SEVEN_Z_MISSING_MSG, find_seven_z
+
+    seven_z = find_seven_z()
+    if not seven_z:
+        raise RuntimeError(
+            f"Cannot extract .rar without rarfile or 7z: {SEVEN_Z_MISSING_MSG}"
+        )
+    dest_real = os.path.realpath(dest)
+    with tempfile.TemporaryDirectory(prefix="nlrar-") as tmp:
+        outdir = os.path.join(tmp, "out")
+        os.makedirs(outdir, exist_ok=True)
+        proc = subprocess.run(
+            [seven_z, "x", archive, f"-o{outdir}", "-y", "-bd"],
+            capture_output=True,
+            text=True,
+            timeout=1800,
+            env=clean_system_env(),
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()[-500:]
+            raise RuntimeError(
+                f"7z rar extraction failed{f': {detail}' if detail else ''}"
+            )
+        total_written = 0
+        for root, dirs, files in os.walk(outdir):
+            for d in dirs:
+                if os.path.islink(os.path.join(root, d)):
+                    raise RuntimeError(f"unsafe rar entry (symlink): {d}")
+            for name in files:
+                full = os.path.join(root, name)
+                if os.path.islink(full):
+                    raise RuntimeError(f"unsafe rar entry (symlink): {name}")
+                if not safe_destination(os.path.realpath(full), outdir):
+                    raise RuntimeError(f"unsafe rar entry (rar-slip): {name}")
+                rel = os.path.relpath(full, outdir).replace("\\", "/")
+                if not safe_relative_path(rel):
+                    raise RuntimeError(f"unsafe rar entry (rar-slip): {rel}")
+                target = os.path.join(dest, rel)
+                if not safe_destination(target, dest):
+                    raise RuntimeError(f"unsafe rar entry (rar-slip): {rel}")
+                parent = os.path.dirname(target)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                    parent_real = os.path.realpath(parent)
+                    if parent_real != dest_real and not safe_destination(
+                        parent_real, dest
+                    ):
+                        raise RuntimeError(
+                            f"unsafe rar entry (post-check parent): {rel}"
+                        )
+                remaining = _MAX_TOTAL_BYTES - total_written
+                try:
+                    with (
+                        safe_open_write(target) as dst,
+                        open(full, "rb") as src,
+                    ):
+                        total_written += copy_capped(
+                            src,
+                            dst,
+                            remaining,
+                            f"archive exceeds the {_MAX_TOTAL_BYTES} byte"
+                            f" budget: {rel}",
+                        )
+                except OSError as e:
+                    if e.errno == errno.ELOOP or os.path.islink(target):
+                        raise RuntimeError(
+                            f"unsafe rar entry (symlink): {rel}"
+                        ) from None
+                    raise
+                if not safe_destination(os.path.realpath(target), dest):
+                    try:
+                        os.remove(target)
+                    except Exception:
+                        pass
+                    raise RuntimeError(
+                        f"unsafe rar entry (post-check file): {rel}"
+                    )
+
+
 def _extract_rar(archive: str, dest: str) -> None:
     try:
         import rarfile  # type: ignore[import-not-found]
     except ImportError:
-        raise RuntimeError(
-            "rarfile is not installed; cannot extract .rar"
-        ) from None
+        _extract_rar_via_7z(archive, dest)
+        return
     with rarfile.RarFile(archive) as rf:  # type: ignore[attr-defined]
         _extract_archive_entries("rar", rf, dest)
 

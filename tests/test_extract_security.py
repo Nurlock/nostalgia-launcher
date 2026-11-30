@@ -450,3 +450,34 @@ def test_deploy_unpack_prefix_enforces_streamed_budget_when_header_lies(
     assert not dest_root.exists()
 
 
+def test_extract_rar_falls_back_to_7z_when_rarfile_missing(
+    tmp_path, monkeypatch
+):
+    """When rarfile is not installed, _extract_rar delegates to 7z and safely
+    copies extracted files into dest; missing 7z gives install guidance."""
+    import os
+
+    out = tmp_path / "out"
+    out.mkdir()
+    archive = out / "client.rar"
+    archive.write_bytes(b"Rar!")
+
+    monkeypatch.setitem(sys.modules, "rarfile", None)
+
+    monkeypatch.setattr(deploy, "find_seven_z", lambda: "")
+    with pytest.raises(RuntimeError, match="7z backend missing"):
+        extract_mod._extract_rar(str(archive), str(out))
+
+    monkeypatch.setattr(deploy, "find_seven_z", lambda: "/usr/bin/7z")
+
+    def fake_run(cmd, **kw):
+        outdir = next(a[2:] for a in cmd if a.startswith("-o"))
+        with open(os.path.join(outdir, "WoW.exe"), "wb") as f:
+            f.write(b"MZ")
+        return type(
+            "Proc", (), {"returncode": 0, "stderr": "", "stdout": ""}
+        )()
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    extract_mod._extract_rar(str(archive), str(out))
+    assert (out / "WoW.exe").read_bytes() == b"MZ"
